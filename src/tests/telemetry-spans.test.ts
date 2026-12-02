@@ -390,7 +390,7 @@ describe("Steered messages and posted ids in the trace", () => {
       expect(capped[0].attributes).toMatchObject({ "steer.span_cap": MAX_STEER_SPANS_PER_TURN });
     });
 
-    it("keeps the turn's other spans as they were", () => {
+    it("keeps the turn's other spans as they were (a model call is recorded from the SDK's messages alone)", () => {
       const handle = startTurn();
       handle.startToolSpan("toolu_1", "Read", { file_path: "/tmp/a" });
       steer(handle, "uuid-1");
@@ -402,7 +402,7 @@ describe("Steered messages and posted ids in the trace", () => {
           .getFinishedSpans()
           .map((span) => span.name)
           .sort(),
-      ).toEqual(["agent_turn", "llm:sonnet", "steer", "tool:Read"]);
+      ).toEqual(["agent_turn", "steer", "tool:Read"]);
     });
   });
 

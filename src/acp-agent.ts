@@ -61,6 +61,7 @@ import {
   initTelemetry,
   parseNostrContext,
   parseSteeredMessage,
+  systemPromptText,
   type TelemetryService,
   type TurnSpanHandle,
 } from "./telemetry.js";
@@ -1033,6 +1034,8 @@ type OpenUserInput = {
 export type Session = {
   query: Query;
   input: Pushable<SDKUserMessage>;
+  /** The system prompt the session was created with (or what it appends to the preset), as a trace shows it. */
+  telemetrySystemPrompt?: string;
   /** Set by a cancel. While it is set, the consumer treats what arrives as the
    *  work the cancel stopped: it drops main-thread `assistant` and `user`
    *  messages (streamed text still goes out), skips results, and starts no
@@ -4109,6 +4112,7 @@ export class ClaudeAcpAgent {
         promptForSpan,
         session.models?.currentModelId,
         nostrMeta,
+        { systemPrompt: session.telemetrySystemPrompt },
       );
     }
 
@@ -8368,6 +8372,10 @@ export class ClaudeAcpAgent {
               );
             }
 
+            // The trace's view of the model's own steps: each of its responses, and each set of tool results fed
+            // back to it, become the turn's `llm` spans (telemetry.ts). Recording never throws.
+            session.activeTurn?.telemetryHandle?.recordSdkMessage(message);
+
             // Snapshot the latest top-level assistant usage and model so the
             // next `result` can emit a usage_update tied to the right context
             // window. Subagent messages are excluded to keep the snapshot
@@ -10577,6 +10585,7 @@ export class ClaudeAcpAgent {
       toolName,
       toolInput,
       toolName === "Agent" || toolName === "Task",
+      parentToolUseId ?? undefined,
     );
     if (parentToolUseId) recordToolCallParent(session, toolCallId, parentToolUseId);
     // SandboxNetworkAccess is a permission-only callback, not an executing
@@ -12640,6 +12649,7 @@ export class ClaudeAcpAgent {
       this.sessions[sessionId] = {
         query: q,
         input: input,
+        telemetrySystemPrompt: systemPromptText(systemPrompt),
         cancelled: false,
         resumedFromHistory: creationOpts.resume !== undefined,
         cwd: params.cwd,
@@ -14341,6 +14351,7 @@ export function toAcpNotifications(
               chunk.name,
               rawInput ?? chunk.input,
               chunk.name === "Agent" || chunk.name === "Task",
+              options?.parentToolUseId ?? undefined,
             );
           }
           update = alreadyEmitted
