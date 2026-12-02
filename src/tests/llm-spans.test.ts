@@ -48,6 +48,17 @@ const results = (
   message: { content: blocks },
 });
 
+/** The end of a response, as the SDK streams it: a `stream_event` whose event is the API's `message_delta`. */
+const messageDelta = (
+  usage: Record<string, number | null>,
+  stopReason: string | null,
+  parent: string | null = null,
+): SdkStreamMessage => ({
+  type: "stream_event",
+  parent_tool_use_id: parent,
+  event: { type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage },
+});
+
 const toolResult = (id: string, content: unknown, isError = false) => ({
   type: "tool_result",
   tool_use_id: id,
@@ -218,6 +229,106 @@ describe("Model calls in the trace", () => {
       "claude.turn.token_count.total": 977,
       "claude.turn.cost_usd": 0.02,
     });
+  });
+
+  it("takes a response's final token counts and stop reason from its message_delta", () => {
+    const handle = startTurn();
+    // The SDK sends the tool_use block's `assistant` message with the usage so far (3 output tokens) and no stop
+    // reason; the message_delta that follows has the response's final, cumulative counts.
+    handle.recordSdkMessage(
+      assistant(
+        "msg_1",
+        { type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "ls" } },
+        { input_tokens: 2, output_tokens: 3, cache_creation_input_tokens: 500 },
+      ),
+    );
+    handle.recordSdkMessage(
+      messageDelta(
+        { output_tokens: 109, input_tokens: null, cache_read_input_tokens: null },
+        "tool_use",
+      ),
+    );
+    handle.recordSdkMessage(results([toolResult("toolu_1", "a.txt")]));
+    handle.recordSdkMessage(
+      assistant(
+        "msg_2",
+        { type: "text", text: "One file." },
+        { input_tokens: 2, output_tokens: 1 },
+      ),
+    );
+    handle.recordSdkMessage(messageDelta({ output_tokens: 7 }, "end_turn"));
+    handle.end("OK", "One file.");
+    const [first, second] = spans("llm:").map((span) => span.attributes);
+    expect(first).toMatchObject({
+      "llm.token_count.prompt": 502,
+      "llm.token_count.completion": 109,
+      "llm.token_count.total": 611,
+      "llm.token_count.prompt_details.cache_write": 500,
+      "claude.stop_reason": "tool_use",
+    });
+    expect(second).toMatchObject({
+      "llm.token_count.completion": 7,
+      "claude.stop_reason": "end_turn",
+    });
+  });
+
+  it("ignores a message_delta with no call open, and every other stream event", () => {
+    const handle = startTurn();
+    handle.recordSdkMessage(messageDelta({ output_tokens: 50 }, "end_turn"));
+    handle.recordSdkMessage({
+      type: "stream_event",
+      parent_tool_use_id: null,
+      event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hi" } },
+    });
+    handle.recordSdkMessage(
+      assistant("msg_1", { type: "text", text: "Hi" }, { input_tokens: 4, output_tokens: 2 }),
+    );
+    handle.recordSdkMessage({
+      type: "stream_event",
+      parent_tool_use_id: null,
+      event: { type: "message_delta", delta: null, usage: "not an object" },
+    });
+    handle.end("OK", "Hi");
+    const [call] = spans("llm:").map((span) => span.attributes);
+    expect(call["llm.token_count.completion"]).toBe(2);
+    expect(call["claude.stop_reason"]).toBeUndefined();
+  });
+
+  it("completes a subagent's call from the message_delta of its own thread", () => {
+    const handle = startTurn();
+    handle.recordSdkMessage(
+      assistant("msg_1", {
+        type: "tool_use",
+        id: "toolu_task",
+        name: "Task",
+        input: { prompt: "Count the files" },
+      }),
+    );
+    handle.startToolSpan("toolu_task", "Task", { prompt: "Count the files" }, true);
+    handle.recordSdkMessage(
+      assistant(
+        "msg_sub",
+        { type: "text", text: "Two." },
+        { input_tokens: 8, output_tokens: 1 },
+        {
+          parent_tool_use_id: "toolu_task",
+        },
+      ),
+    );
+    handle.recordSdkMessage(messageDelta({ output_tokens: 40 }, "end_turn", "toolu_task"));
+    handle.endToolSpan("toolu_task", "Two.", false);
+    handle.end("OK", "Two.");
+    const subagentCall = spans("llm:").find(
+      (span) => span.attributes["claude.parent_tool_use_id"] === "toolu_task",
+    )!;
+    expect(subagentCall.attributes).toMatchObject({
+      "llm.token_count.completion": 40,
+      "claude.stop_reason": "end_turn",
+    });
+    const mainCall = spans("llm:").find(
+      (span) => span.attributes["claude.parent_tool_use_id"] === undefined,
+    )!;
+    expect(mainCall.attributes["llm.token_count.completion"]).toBe(5);
   });
 
   it("runs a call from what was fed to the model to its response's last block", () => {
