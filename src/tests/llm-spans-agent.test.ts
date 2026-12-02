@@ -74,6 +74,24 @@ const assistant = (
   },
 });
 
+/** The end of a response, as the SDK streams it: the API's `message_delta`, with the final counts. */
+const messageDelta = (outputTokens: number, stopReason: string) => ({
+  type: "stream_event",
+  parent_tool_use_id: null,
+  uuid: randomUUID(),
+  session_id: "test-session",
+  event: {
+    type: "message_delta",
+    delta: { stop_reason: stopReason, stop_sequence: null },
+    usage: {
+      output_tokens: outputTokens,
+      input_tokens: null,
+      cache_read_input_tokens: null,
+      cache_creation_input_tokens: null,
+    },
+  },
+});
+
 const waitFor = async (cond: () => boolean) => {
   for (let i = 0; i < 400; i++) {
     if (cond()) return;
@@ -126,6 +144,8 @@ describe("model calls of a real turn in the trace", () => {
             { type: "tool_use", id: "toolu_read", name: "Read", input: { file_path: "/tmp/a" } },
             { input_tokens: 20, output_tokens: 30 },
           );
+          // The block's message had the usage so far; the response's final counts come after it
+          yield messageDelta(109, "tool_use");
           yield {
             type: "user",
             parent_tool_use_id: null,
@@ -144,6 +164,7 @@ describe("model calls of a real turn in the trace", () => {
               output_tokens: 9,
             },
           );
+          yield messageDelta(14, "end_turn");
           yield successfulResultMessage();
           yield idle;
         })(),
@@ -181,7 +202,8 @@ describe("model calls of a real turn in the trace", () => {
       "llm.input_messages.1.message.role": "user",
       "llm.output_messages.0.message.content": "Let me read it.",
       "llm.output_messages.0.message.tool_calls.0.tool_call.function.name": "Read",
-      "llm.token_count.completion": 30,
+      "llm.token_count.completion": 109,
+      "claude.stop_reason": "tool_use",
     });
     expect(String(calls[0].attributes["llm.input_messages.1.message.content"])).toContain(
       "what is in /tmp/a?",
@@ -192,6 +214,8 @@ describe("model calls of a real turn in the trace", () => {
       "llm.input_messages.0.message.content": "hello world",
       "llm.output_messages.0.message.content": "It says hello world.",
       "llm.token_count.prompt": 60,
+      "llm.token_count.completion": 14,
+      "claude.stop_reason": "end_turn",
     });
     expect(read.parentSpanContext?.spanId).toBe(turn.spanContext().spanId);
     expect(read.attributes["output.value"]).toBe("hello world");

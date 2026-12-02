@@ -387,6 +387,11 @@ export interface SdkStreamMessage {
     stop_reason?: string | null;
   };
   error?: unknown;
+  /**
+   * A `stream_event`'s API event. Its `message_delta` closes a response: the final, cumulative token counts and the
+   * stop reason, which the `assistant` messages of the response's blocks do not have yet when they are sent.
+   */
+  event?: { type?: string; delta?: unknown; usage?: unknown };
 }
 
 /** What a turn's span knows beyond its prompt. */
@@ -521,7 +526,8 @@ export interface TurnSpanHandle {
    * fed to it since the call before (the prompt, then tool results and steered messages), what it answered (text,
    * thinking, tool calls), its model, token counts and stop reason. The span is a child of the turn's span, or of the
    * subagent's span for a subagent's response, and runs from what was fed to the model to its response's last block.
-   * A no-op once the turn has ended. Never throws.
+   * A `stream_event` whose event is `message_delta` gives the open call of its thread its final token counts and stop
+   * reason; other stream events are ignored. A no-op once the turn has ended. Never throws.
    */
   recordSdkMessage(message: SdkStreamMessage): void;
   recordUsage(usage: AnthropicUsage, totalCostUsd?: number): void;
@@ -919,6 +925,33 @@ export function initTelemetry(
           }
         };
 
+        // A response streams one block to a message, each with the usage so far, and its message_delta the final,
+        // cumulative counts: keep the largest of each count. A count the event leaves out (null) keeps its value.
+        const mergeUsage = (call: OpenCall, usage: object | null | undefined): void => {
+          const counts = call.usage as Record<string, number | undefined>;
+          for (const [key, value] of Object.entries(usage ?? {})) {
+            if (typeof value !== "number") continue;
+            counts[key] = Math.max(counts[key] ?? 0, value);
+          }
+        };
+
+        // The response's message_delta comes after its last block: the call it closes is the thread's open one. With
+        // no call open (a response with no block), there is nothing to complete.
+        const recordResponseEnd = (
+          thread: string,
+          event: NonNullable<SdkStreamMessage["event"]>,
+        ): void => {
+          const call = openCalls.get(thread);
+          if (!call) return;
+          if (event.usage && typeof event.usage === "object") mergeUsage(call, event.usage);
+          const stopReason =
+            event.delta && typeof event.delta === "object"
+              ? (event.delta as { stop_reason?: unknown }).stop_reason
+              : undefined;
+          if (typeof stopReason === "string" && stopReason) call.stopReason = stopReason;
+          call.lastAt = Date.now();
+        };
+
         const recordAssistant = (thread: string, message: SdkStreamMessage): void => {
           const body = message.message;
           if (!body || body.model === "<synthetic>") return;
@@ -955,12 +988,7 @@ export function initTelemetry(
               toolNames.set(block.id, name);
             }
           }
-          // A response streams one block to a message, each with the usage so far: keep the largest of each count
-          for (const [key, value] of Object.entries(body.usage ?? {})) {
-            if (typeof value !== "number") continue;
-            const counts = call.usage as Record<string, number | undefined>;
-            counts[key] = Math.max(counts[key] ?? 0, value);
-          }
+          mergeUsage(call, body.usage);
           if (body.stop_reason) call.stopReason = body.stop_reason;
           if (message.error !== undefined && message.error !== null) {
             call.error =
@@ -1183,6 +1211,9 @@ export function initTelemetry(
               if (thread && !activeToolSpans.has(thread)) return;
               if (message.type === "assistant") recordAssistant(thread, message);
               else if (message.type === "user") recordFedBack(thread, message);
+              else if (message.type === "stream_event" && message.event?.type === "message_delta") {
+                recordResponseEnd(thread, message.event);
+              }
             } catch (err) {
               logger?.error(
                 `[Telemetry] Could not record a model message: ${err instanceof Error ? err.message : String(err)}`,

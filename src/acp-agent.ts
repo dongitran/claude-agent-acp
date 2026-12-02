@@ -7962,6 +7962,11 @@ export class ClaudeAcpAgent {
             break;
           }
           case "stream_event": {
+            // A response's message_delta carries its final token counts and stop reason, after the `assistant`
+            // messages of its blocks: its llm span takes them (telemetry.ts). Recording never throws.
+            if (message.event.type === "message_delta") {
+              session.activeTurn?.telemetryHandle?.recordSdkMessage(message);
+            }
             // The API's compaction block streams the retained summary text;
             // `content` is null on the opening block and on a failed compaction.
             // Only the root conversation's compaction is the session's: a
