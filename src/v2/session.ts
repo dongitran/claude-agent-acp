@@ -92,6 +92,7 @@ import { agentFileChangeReportMeta } from "../file-change-audit.js";
 import type { AirSupport } from "./air.js";
 import { TurnFileChanges } from "./file-changes.js";
 import type { TurnTrace } from "./turn-trace.js";
+import { mcpSecrets } from "../telemetry.js";
 import { SessionCommands } from "./commands.js";
 import type { SessionConfig } from "./config.js";
 import {
@@ -288,6 +289,11 @@ export class V2Session implements RequestTarget {
   /** The JSON of the query's MCP servers. */
   private mcpServers = "";
   /**
+   * What no trace of the session may hold of its MCP servers (see `mcpSecrets`),
+   * also of the servers that a resume gave the running query.
+   */
+  readonly traceSecrets = new Set<string>();
+  /**
    * Whether Claude Code refused to start this query with the session's MCP
    * servers (see `startAroundRefusedMcpServers`). The query then runs without
    * them, also after a resume of the active session.
@@ -456,6 +462,7 @@ export class V2Session implements RequestTarget {
     this.hasHistory = resumed;
     this.resumedFromHistory = resumed;
     this.mcpServers = JSON.stringify(mcpServers);
+    this.keepFromTraces(mcpServers);
     this.mcpServersRefused = mcpServersRefused;
     this.commands = new SessionCommands(query, this.adapter.remoteSession);
     void this.consume(query);
@@ -562,11 +569,17 @@ export class V2Session implements RequestTarget {
    */
   async setMcpServers(servers: McpServers, unserved: readonly UnservedMcpServer[]): Promise<void> {
     const key = JSON.stringify(servers);
+    // Before the query has them: a call of a new server can fail at once.
+    this.keepFromTraces(servers);
     if (key !== this.mcpServers) {
       await this.query?.setMcpServers(servers);
       this.mcpServers = key;
     }
     this.reports.mcpServersChanged(Object.keys(servers), unserved);
+  }
+
+  private keepFromTraces(servers: McpServers): void {
+    for (const secret of mcpSecrets(servers)) this.traceSecrets.add(secret);
   }
 
   // --- Requests ---------------------------------------------------------

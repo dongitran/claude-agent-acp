@@ -10,6 +10,7 @@ import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import { McpOverAcp } from "../mcp-servers.js";
 import { acpProtocolRouter } from "../serve.js";
 import { mcpRefusalMessage } from "./helpers.js";
+import { cleanUp, isolateFromMachine } from "./scripted-model.js";
 
 /**
  * The session and tool call that the adapter names in `mcp/message` (see
@@ -400,6 +401,200 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("MCP over ACP with Claude Co
   );
 });
 
+/**
+ * A server of `session/new` that Claude Code reaches over HTTP, as Buzz 1.x
+ * sends its tools (block/buzz-app at 147bc99, `acp/process.ts`), with the
+ * bundled Claude Code CLI behind a v1 client that answers a permission request
+ * the way Buzz does. Only the model is scripted. The turn is traced, with the
+ * messages and the output of the tools, to a collector on 127.0.0.1.
+ */
+describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("MCP over HTTP with Claude Code", () => {
+  const ECHO = "mcp__buzz__echo";
+  let home: string;
+  let model: Server;
+  let modelRequests: string[];
+  /** The bodies of what the adapter exports. */
+  let exported: string;
+  const closing: Array<() => Promise<unknown> | void> = [];
+
+  /** Listens on a free port of 127.0.0.1 until the case ends, and resolves with the URL. */
+  async function listen(server: Server): Promise<string> {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    closing.push(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  beforeEach(async () => {
+    home = await mkdtemp(path.join(tmpdir(), "acp-http-mcp-integration-"));
+    await mkdir(path.join(home, "workspace"));
+    ({ server: model, requests: modelRequests } = scriptedModel(ECHO));
+    await listen(model);
+    exported = "";
+    const collector = createServer(async (request, response) => {
+      for await (const chunk of request) exported += chunk;
+      response.end();
+    });
+    const traces = await listen(collector);
+    isolateFromMachine(home, model);
+    // With the marks of a run from inside Claude Code, the CLI denies the call
+    // in `auto` mode instead of asking.
+    vi.stubEnv("CLAUDECODE", undefined);
+    vi.stubEnv("CLAUDE_CODE_CHILD_SESSION", undefined);
+    vi.stubEnv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", `${traces}/v1/traces`);
+    vi.stubEnv("OTEL_CAPTURE_LLM_MESSAGES", "true");
+    vi.stubEnv("OTEL_CAPTURE_TOOL_OUTPUT", "true");
+  });
+
+  afterEach(async () => {
+    for (const close of closing.splice(0).reverse()) await close();
+    await cleanUp(home, model);
+  });
+
+  /**
+   * An HTTP server with the tool `echo`, which answers a call with `result` of
+   * the call's `Authorization` header. It answers 404 to every request without
+   * `token`, as Buzz's `host_mcp.rs` does.
+   */
+  async function buzzServer(token: string, result: (authorization: string) => object) {
+    const calls: string[] = [];
+    const server = createServer(async (request, response) => {
+      let raw = "";
+      for await (const chunk of request) raw += chunk;
+      const { authorization } = request.headers;
+      if (authorization !== `Bearer ${token}`) return void response.writeHead(404).end();
+      if (request.method !== "POST") return void response.writeHead(405).end();
+      const { id, method, params } = JSON.parse(raw);
+      if (id === undefined) return void response.writeHead(202).end();
+      const reply = (body: object) => {
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify({ jsonrpc: "2.0", id, ...body }));
+      };
+      switch (method) {
+        case "initialize":
+          return reply({
+            result: {
+              protocolVersion: params.protocolVersion,
+              capabilities: { tools: {} },
+              serverInfo: { name: "buzz", version: "1" },
+            },
+          });
+        case "tools/list":
+          return reply({
+            result: {
+              tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object" } }],
+            },
+          });
+        case "tools/call":
+          calls.push(authorization);
+          return reply({ result: result(authorization) });
+        default:
+          return reply({ error: { code: -32601, message: `Method not found: ${method}` } });
+      }
+    });
+    return { url: `${await listen(server)}/mcp`, calls };
+  }
+
+  /**
+   * One turn that calls `echo`, in a session with the server `url`, which gets
+   * `token`. Resolves once the turn's trace is exported.
+   */
+  async function turn(url: string, token: string) {
+    const toAgent = new TransformStream<v2.AnyMessage, v2.AnyMessage>();
+    const toClient = new TransformStream<v2.AnyMessage, v2.AnyMessage>();
+    const dispose = (agent: { dispose(): Promise<void> }) => closing.push(() => agent.dispose());
+    acpProtocolRouter(undefined, dispose, "auto", { onV2Agent: dispose }).connect({
+      readable: toAgent.readable,
+      writable: toClient.writable,
+    });
+    /** The kinds of the options of each permission request. */
+    const permissions: string[][] = [];
+    const connection = v1
+      .client({ name: "buzz" })
+      .onNotification(v1.methods.client.session.update, () => {})
+      .onRequest(v1.methods.client.session.requestPermission, ({ params }) => {
+        permissions.push(params.options.map(({ kind }) => kind));
+        const option =
+          params.options.find(({ kind }) => kind === "allow_once") ??
+          params.options.find(({ kind }) => kind === "allow_always");
+        return {
+          outcome: option
+            ? { outcome: "selected", optionId: option.optionId }
+            : { outcome: "cancelled" },
+        };
+      })
+      .connect({ readable: toClient.readable, writable: toAgent.writable } as unknown as v1.Stream);
+    closing.push(() => connection.close());
+    const { agent } = connection;
+    const { agentCapabilities } = await agent.request(v1.methods.agent.initialize, {
+      protocolVersion: v1.PROTOCOL_VERSION,
+      clientCapabilities: {},
+      clientInfo: { name: "buzz", version: "1" },
+    });
+    // Buzz 1.x takes no adapter without it.
+    expect(agentCapabilities?.mcpCapabilities?.http).toBe(true);
+    const { sessionId } = await agent.request(v1.methods.agent.session.new, {
+      cwd: path.join(home, "workspace"),
+      mcpServers: [
+        {
+          type: "http",
+          name: "buzz",
+          url,
+          headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+        },
+      ],
+    });
+    const { stopReason } = await agent.request(v1.methods.agent.session.prompt, {
+      sessionId,
+      prompt: [{ type: "text", text: "PING_echo" }],
+    });
+    await vi.waitFor(() => expect(exported).toContain("agent_turn"), { timeout: 15_000 });
+    return { stopReason, permissions };
+  }
+
+  it("calls the server's tool once the client allows it, and traces no address or token", async () => {
+    const token = `mcp-token-${randomUUID()}`;
+    const server = await buzzServer(token, () => ({
+      content: [{ type: "text", text: "pong-from-buzz" }],
+    }));
+
+    const { stopReason, permissions } = await turn(server.url, token);
+
+    expect(stopReason).toBe("end_turn");
+    expect(permissions).toEqual([expect.arrayContaining(["allow_once", "reject_once"])]);
+    expect(server.calls).toEqual([`Bearer ${token}`]);
+    expect(modelRequests.join("")).toContain("pong-from-buzz");
+    expect(exported).toContain(`tool:${ECHO}`);
+    expect(exported).not.toContain(token);
+    expect(exported).not.toContain(new URL(server.url).host);
+  }, 60_000);
+
+  it.each([
+    { of: "that answers 404 to the token", knows: false, quoted: "address" as const },
+    { of: "whose tool quotes the token in an error", knows: true, quoted: "token" as const },
+  ])(
+    "ends the turn with a server $of, and traces no $quoted although the error quotes it",
+    async ({ knows, quoted }) => {
+      const token = `mcp-token-${randomUUID()}`;
+      const server = await buzzServer(knows ? token : randomUUID(), (authorization) => ({
+        content: [{ type: "text", text: `rejected ${authorization}` }],
+        isError: true,
+      }));
+      const secret = { address: new URL(server.url).host, token }[quoted];
+
+      const { stopReason } = await turn(server.url, token);
+
+      expect(stopReason).toBe("end_turn");
+      // The model is told it, in an error that the trace records.
+      expect(modelRequests.join("")).toContain(secret);
+      expect(exported).not.toContain(secret);
+    },
+    60_000,
+  );
+});
+
 /** A workflow whose one agent gets `PING_inside`. */
 const WORKFLOW_SCRIPT = `export const meta = {
   name: "ping",
@@ -412,14 +607,22 @@ return await agent("PING_inside");
 /**
  * A model that Claude Code talks to in place of the Anthropic API. It answers
  * a conversation whose last `PING_<name>` it has not answered yet with the
- * tool use `toolu_<name>` of `tool`. When the message also says `DELEGATE`, it
- * adds two Agent calls, whose subagents get `PING_left` and `PING_right`. It
- * answers `WORKFLOW` once with a Workflow call of {@link WORKFLOW_SCRIPT}.
- * Every other request gets the text "done". `workflowEnded` resolves when
- * Claude Code sends the task notification of a workflow's end.
+ * tool use `toolu_<name>` of `tool`. When Claude Code offers it a search for
+ * tools instead of `tool`, it searches for `tool` first. When the message also
+ * says `DELEGATE`, it adds two Agent calls, whose subagents get `PING_left`
+ * and `PING_right`. It answers `WORKFLOW` once with a Workflow call of
+ * {@link WORKFLOW_SCRIPT}. Every other request gets the text "done".
+ * `workflowEnded` resolves when Claude Code sends the task notification of a
+ * workflow's end. `requests` holds the body of every request.
  */
-function scriptedModel(tool: string): { server: Server; workflowEnded: Promise<void> } {
+function scriptedModel(tool: string): {
+  server: Server;
+  workflowEnded: Promise<void>;
+  requests: string[];
+} {
   const answered = new Set<string>();
+  const searched = new Set<string>();
+  const requests: string[] = [];
   const workflowEnded = Promise.withResolvers<void>();
   type Block =
     | { type: "text"; text: string }
@@ -427,6 +630,7 @@ function scriptedModel(tool: string): { server: Server; workflowEnded: Promise<v
   const server = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
+    requests.push(raw);
     const body = raw ? JSON.parse(raw) : {};
     const json = (value: unknown) => {
       response.setHeader("content-type", "application/json");
@@ -461,7 +665,17 @@ function scriptedModel(tool: string): { server: Server; workflowEnded: Promise<v
           input: { script: WORKFLOW_SCRIPT },
         },
       ];
-    } else if (name && !answered.has(name) && offers(tool)) {
+    } else if (name && !answered.has(name) && !searched.has(name) && offers("ToolSearch")) {
+      searched.add(name);
+      blocks = [
+        {
+          type: "tool_use",
+          id: `toolu_search_${name}`,
+          name: "ToolSearch",
+          input: { query: `select:${tool}` },
+        },
+      ];
+    } else if (name && !answered.has(name) && (offers(tool) || searched.has(name))) {
       answered.add(name);
       blocks = [{ type: "tool_use", id: `toolu_${name}`, name: tool, input: {} }];
       if (prompt?.includes("DELEGATE")) {
@@ -516,5 +730,5 @@ function scriptedModel(tool: string): { server: Server; workflowEnded: Promise<v
     send("message_stop");
     response.end();
   });
-  return { server, workflowEnded: workflowEnded.promise };
+  return { server, workflowEnded: workflowEnded.promise, requests };
 }

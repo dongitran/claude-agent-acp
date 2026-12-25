@@ -73,6 +73,7 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async (importOriginal) => ({
       setModel: async () => {},
       applyFlagSettings: async () => {},
       mcpServerStatus: async () => [],
+      setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
       interrupt,
       close: () => {
         output.end();
@@ -129,12 +130,15 @@ const assistant = (id: string, block: Record<string, unknown>) => ({
   },
 });
 
-const toolResult = (toolUseId: string, content: string) => ({
+const toolResult = (toolUseId: string, content: string, isError = false) => ({
   type: "user",
   parent_tool_use_id: null,
   uuid: randomUUID(),
   session_id: "session",
-  message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, content }] },
+  message: {
+    role: "user",
+    content: [{ type: "tool_result", tool_use_id: toolUseId, content, is_error: isError }],
+  },
 });
 
 const result = (overrides: Record<string, unknown> = {}) => ({
@@ -204,7 +208,10 @@ describe("Phoenix tracing of an ACP v2 session", () => {
       cancel(): Promise<void>;
       /** Answers the permission request that is open. */
       allow(): Promise<void>;
+      /** Resumes the active session with `mcpServers`. */
+      resume(mcpServers: v2.McpServer[]): Promise<unknown>;
     }) => Promise<void>,
+    mcpServers: v2.McpServer[] = [],
   ) {
     let allowOpenRequest: (() => void) | undefined;
     const app = v2
@@ -230,7 +237,10 @@ describe("Phoenix tracing of an ACP v2 session", () => {
           info: { name: "trace-test", version: "1.0.0" },
           capabilities: {},
         });
-        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, {
+          cwd,
+          mcpServers,
+        });
         const claude = fake.processes.at(-1)!;
         let prompts = 0;
         const push = async (text: string) => {
@@ -258,6 +268,8 @@ describe("Phoenix tracing of an ACP v2 session", () => {
             await vi.waitFor(() => expect(allowOpenRequest).toBeDefined());
             allowOpenRequest!();
           },
+          resume: (mcpServers) =>
+            agent.request(v2.methods.agent.session.resume, { sessionId, cwd, mcpServers }),
         });
       },
     );
@@ -308,6 +320,51 @@ describe("Phoenix tracing of an ACP v2 session", () => {
       "nostr.event_id": STEERED_ID,
     });
     expect(spans("tool:Read")[0].attributes["output.value"]).toBe("hello world");
+  });
+
+  it("keeps the addresses and tokens of MCP servers out of the spans, also of a resume's", async () => {
+    const server = (port: number): v2.McpServer => ({
+      type: "http",
+      name: "buzz",
+      url: `http://127.0.0.1:${port}/mcp`,
+      headers: [{ name: "Authorization", value: `Bearer mcp-token-of-${port}` }],
+    });
+    await withSession(
+      async ({ claude, prompt, resume }) => {
+        /** A turn whose one call fails with an error that quotes the server. */
+        const failingCall = async (port: number) => {
+          const pushed = await prompt(OPENING);
+          claude.send(
+            assistant(`msg_${port}`, {
+              type: "tool_use",
+              id: `toolu_${port}`,
+              name: "mcp__buzz__echo",
+              input: {},
+            }),
+          );
+          claude.send(
+            toolResult(
+              `toolu_${port}`,
+              `http://127.0.0.1:${port} rejected mcp-token-of-${port}`,
+              true,
+            ),
+          );
+          claude.send(result({ user_message_uuids: [pushed.uuid] }));
+          claude.send(idle());
+        };
+        await failingCall(41000);
+        await turnsEnded(1);
+        await resume([server(42000)]);
+        await failingCall(42000);
+        await turnsEnded(2);
+      },
+      [server(41000)],
+    );
+
+    expect(spans("tool:mcp__buzz__echo").map((span) => span.attributes["error.message"])).toEqual([
+      "[REDACTED] rejected [REDACTED]",
+      "[REDACTED] rejected [REDACTED]",
+    ]);
   });
 
   it("gives a prompt that waits behind a permission request a turn of its own", async () => {

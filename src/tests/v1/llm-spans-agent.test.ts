@@ -7,6 +7,8 @@ import {
 } from "@opentelemetry/sdk-trace-node";
 import type { AcpClient } from "../../acp-client.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
+import { query, type Query } from "@anthropic-ai/claude-agent-sdk";
+import { makeMockQuery } from "../helpers.js";
 import { initTelemetry, type TelemetryService } from "../../telemetry.js";
 import { Pushable } from "../../utils.js";
 import {
@@ -221,5 +223,77 @@ describe("model calls of a real turn in the trace", () => {
     expect(read.parentSpanContext?.spanId).toBe(turn.spanContext().spanId);
     expect(read.attributes["output.value"]).toBe("hello world");
     expect(turn.attributes["claude.llm_calls"]).toBe(2);
+  });
+
+  it("keeps the address and token of the session's MCP servers out of the spans", async () => {
+    const url = "http://127.0.0.1:41000/mcp";
+    const token = "mcp-token-0123456789";
+    vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+      const claude = (async function* () {
+        const iter = (prompt as AsyncIterable<any>)[Symbol.asyncIterator]();
+        yield userEcho((await iter.next()).value);
+        yield assistant("msg_1", {
+          type: "tool_use",
+          id: "toolu_echo",
+          name: "mcp__buzz__echo",
+          input: {},
+        });
+        yield {
+          type: "user",
+          parent_tool_use_id: null,
+          uuid: randomUUID(),
+          session_id: "test-session",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_echo",
+                is_error: true,
+                content: `${new URL(url).origin} rejected Bearer ${token}`,
+              },
+            ],
+          },
+        };
+        yield successfulResultMessage();
+        yield idle;
+      })();
+      const controls = makeMockQuery({
+        initializationResult: async () => ({
+          models: [{ value: MODEL, displayName: "Sonnet", description: "" }],
+        }),
+      });
+      // The stream iterates itself.
+      return Object.assign(claude, controls, {
+        [Symbol.asyncIterator]: () => claude,
+      }) as unknown as Query;
+    });
+    const agent = new ClaudeAcpAgent({ sessionUpdate: async () => {} } as unknown as AcpClient, {
+      log: () => {},
+      error: () => {},
+    });
+    agent.telemetry = service;
+
+    const { sessionId } = await agent.newSession({
+      cwd: process.cwd(),
+      mcpServers: [
+        {
+          type: "http",
+          name: "buzz",
+          url,
+          headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+        },
+      ],
+    });
+    await agent.prompt({ sessionId, prompt: [{ type: "text", text: "echo" }] });
+    await waitFor(() => exporter.getFinishedSpans().some((span) => span.name === "agent_turn"));
+
+    const spans = exporter.getFinishedSpans();
+    const exported = JSON.stringify(spans.map(({ attributes, status }) => [attributes, status]));
+    expect(exported).not.toContain("127.0.0.1:41000");
+    expect(exported).not.toContain(token);
+    expect(spans.find((span) => span.name === "tool:mcp__buzz__echo")!.attributes).toMatchObject({
+      "error.message": "[REDACTED] rejected [REDACTED]",
+    });
   });
 });

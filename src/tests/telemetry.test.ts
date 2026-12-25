@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   initTelemetry,
+  mcpSecrets,
   parseNostrContext,
   redactSecrets,
   truncatePayload,
@@ -86,6 +87,47 @@ describe("Telemetry Unit Test Suite", () => {
     it("preserves short payloads without truncation", () => {
       const short = "Hello world";
       expect(truncatePayload(short, 100)).toBe("Hello world");
+    });
+  });
+
+  describe("MCP server secrets", () => {
+    it("lists the address, header values and credentials of the servers reached at a URL", () => {
+      const secrets = mcpSecrets({
+        buzz: {
+          type: "http",
+          url: "http://127.0.0.1:41000/mcp?key=query-key-0123",
+          headers: {
+            Authorization: "Bearer bearer-token-0123",
+            "X-Tag": "tag-value-0123",
+            "X-Debug": "1",
+          },
+        },
+        remote: { type: "sse", url: "https://api.example.com/sse" },
+        local: { type: "stdio", command: "tool", env: { KEY: "stdio-env-value" } },
+      });
+
+      expect(secrets).toEqual(
+        new Set([
+          "http://127.0.0.1:41000/mcp?key=query-key-0123",
+          "http://127.0.0.1:41000",
+          "127.0.0.1:41000",
+          "query-key-0123",
+          "Bearer bearer-token-0123",
+          "bearer-token-0123",
+          "tag-value-0123",
+          "https://api.example.com/sse",
+          "https://api.example.com",
+        ]),
+      );
+    });
+
+    it("hides the longer of two overlapping secrets first", () => {
+      expect(
+        redactSecrets(
+          "Bearer abcdefgh1234, then abcdefgh1234",
+          new Set(["abcdefgh1234", "Bearer abcdefgh1234"]),
+        ),
+      ).toBe("[REDACTED], then [REDACTED]");
     });
   });
 

@@ -66,7 +66,12 @@ export class TurnTrace {
     private readonly telemetry: TelemetryService,
     private readonly sessionId: string,
     private readonly logger: Logger,
-    private readonly context: { systemPrompt: string | undefined; model: () => string },
+    private readonly context: {
+      systemPrompt: string | undefined;
+      model: () => string;
+      /** See `V2Session.traceSecrets`. */
+      secrets: ReadonlySet<string>;
+    },
   ) {}
 
   /** The prompt `uuid` went to Claude Code. `busy`: a turn of Claude Code is open. */
@@ -155,7 +160,7 @@ export class TurnTrace {
       text,
       this.context.model(),
       parseNostrContext(allText),
-      { systemPrompt: this.context.systemPrompt },
+      { systemPrompt: this.context.systemPrompt, secrets: this.context.secrets },
     );
     return {
       span,
