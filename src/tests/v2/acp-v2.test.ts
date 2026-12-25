@@ -2026,6 +2026,22 @@ describe("ACP v2 sessions", () => {
     });
   });
 
+  // The client's JSON, which reaches Claude Code as it is.
+  it("creates a session whose options give an MCP server `headers: null`", async () => {
+    const client = v2Client();
+    const extra = { type: "http", url: "http://127.0.0.1:1/mcp", headers: null };
+    await client.app.connectWith(connectRouter(), async (agent) => {
+      await initializeV2(agent);
+      await agent.request(v2.methods.agent.session.new, {
+        cwd,
+        _meta: { claudeCode: { options: { mcpServers: { extra } } } },
+      });
+      await client.authUpdate(1);
+    });
+
+    expect(sdk.queryOptions[0].mcpServers).toEqual({ extra });
+  });
+
   it("rejects an MCP transport that v1 cannot express", async () => {
     const { app, authUpdate } = v2Client();
     await app.connectWith(connectRouter(), async (agent) => {

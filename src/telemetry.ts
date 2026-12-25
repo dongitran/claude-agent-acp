@@ -92,21 +92,27 @@ function getProcessSecrets(): string[] {
  * the values of its query and its header values, with and without the `Bearer` of a credential. Claude Code (2.1.355)
  * quotes the origin when a server answers 404 ("MCP endpoint not found at http://127.0.0.1:41000"), and a server can
  * quote its token in an error of its own.
+ *
+ * The servers of `_meta.claudeCode.options.mcpServers` are the client's JSON, and a session starts with other types in
+ * it than declared. This skips what it cannot read and never throws.
  */
-export function mcpSecrets(servers: Record<string, unknown> = {}): Set<string> {
+export function mcpSecrets(servers?: Record<string, unknown> | null): Set<string> {
   const values: string[] = [];
-  for (const server of Object.values(servers)) {
-    const { url, headers = {} } = server as { url?: string; headers?: Record<string, string> };
-    if (!url) continue;
+  for (const server of Object.values(servers ?? {})) {
+    const { url, headers } = (server ?? {}) as { url?: unknown; headers?: unknown };
+    if (typeof url !== "string") continue;
     values.push(url);
     if (URL.canParse(url)) {
-      const { origin, host, port, searchParams } = new URL(url);
-      values.push(origin, ...searchParams.values());
+      const { href, origin, host, port, searchParams } = new URL(url);
+      values.push(href, origin, ...searchParams.values());
       // Without a port the host is a public name, such as `api.example.com`.
       if (port) values.push(host);
     }
-    for (const value of Object.values(headers)) {
-      values.push(value, value.replace(/^(Bearer|Basic|token)\s+/i, ""));
+    for (const value of Object.values(headers ?? {})) {
+      if (typeof value !== "string") continue;
+      // The server gets it without the white space around it.
+      const sent = value.trim();
+      values.push(value, sent, sent.replace(/^(Bearer|Basic|token)\s+/i, ""));
     }
   }
   return new Set(values.filter((value) => value.length >= MIN_MCP_SECRET_CHARS));

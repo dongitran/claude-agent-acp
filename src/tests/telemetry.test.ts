@@ -121,6 +121,52 @@ describe("Telemetry Unit Test Suite", () => {
       );
     });
 
+    it("skips what has another type than a server's config declares", () => {
+      const secrets = mcpSecrets({
+        none: null,
+        numbered: { type: "http", url: 41000 },
+        bare: { type: "http", url: "http://127.0.0.1:41000/mcp", headers: null },
+        odd: {
+          type: "http",
+          url: "http://127.0.0.1:42000/mcp",
+          headers: { "X-Number": 1, "X-Null": null, "X-Tag": "tag-value-0123" },
+        },
+      });
+
+      expect(secrets).toEqual(
+        new Set([
+          "http://127.0.0.1:41000/mcp",
+          "http://127.0.0.1:41000",
+          "127.0.0.1:41000",
+          "http://127.0.0.1:42000/mcp",
+          "http://127.0.0.1:42000",
+          "127.0.0.1:42000",
+          "tag-value-0123",
+        ]),
+      );
+      expect(mcpSecrets(null)).toEqual(new Set());
+    });
+
+    it("hides a URL and a header value also as the server gets them, without the white space", () => {
+      const secrets = mcpSecrets({
+        buzz: {
+          type: "http",
+          url: "http://127.0.0.1:41000/mcp/path-token-0123\n",
+          headers: { Authorization: "Bearer bearer-token-0123\n" },
+        },
+      });
+
+      expect(
+        redactSecrets(
+          "http://127.0.0.1:41000/mcp/path-token-0123 rejected Bearer bearer-token-0123",
+          secrets,
+        ),
+      ).toBe("[REDACTED] rejected [REDACTED]");
+      expect(redactSecrets("unknown token bearer-token-0123.", secrets)).toBe(
+        "unknown token [REDACTED].",
+      );
+    });
+
     it("hides the longer of two overlapping secrets first", () => {
       expect(
         redactSecrets(
