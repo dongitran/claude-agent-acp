@@ -10,9 +10,6 @@ export const PERMISSION_OPTION_ID = {
   exitPlanAuto: "exit-plan-auto",
   exitPlanAcceptEdits: "exit-plan-accept-edits",
   exitPlanDefault: "exit-plan-default",
-  exitPlanClearAuto: "exit-plan-clear-auto",
-  exitPlanClearBypass: "exit-plan-clear-bypass",
-  exitPlanClearAcceptEdits: "exit-plan-clear-accept-edits",
   reject: "reject",
 } as const;
 
@@ -29,10 +26,6 @@ export interface PermissionOptionContext {
   availableModes?: readonly string[];
   /** The mode the session left when it entered plan mode. */
   prePlanMode?: string;
-  contextUsedPercent?: number;
-  /** False when no ACP turn can continue an accepted plan in a fresh
-   *  context. Then an ExitPlanMode request offers no clear-context option. */
-  allowContextReset?: boolean;
 }
 
 export function allowOnce(name = "Yes"): PermissionOption {

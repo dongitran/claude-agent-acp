@@ -7,7 +7,7 @@ import {
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
-import type { Logger } from "./acp-agent.js";
+import type { Logger } from "./logger.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -361,8 +361,9 @@ export interface SteerSpanInput {
   uuid: string;
   /** The steered message as the agent received it. Redacted and truncated here, as a turn's prompt is. */
   text: string;
-  /** How the SDK was told to deliver it: `later` while a permission or elicitation request is open. */
-  priority: "now" | "later";
+  /** How the SDK was told to deliver it (see `steeringPriority`): `next` by default, `later` while a permission or
+   *  elicitation request is open, `now` for a command that must not wait for the turn. */
+  priority: "now" | "next" | "later";
   nostrMeta?: NostrMetadata;
   /** When the steer arrived, in milliseconds since the epoch: where the span starts. */
   arrivedAt?: number;

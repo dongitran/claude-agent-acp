@@ -1,9 +1,4 @@
-import type {
-  PlanEntry,
-  ToolCallContent,
-  ToolCallLocation,
-  ToolKind,
-} from "@agentclientprotocol/sdk/unstable";
+import type { PlanEntry } from "@agentclientprotocol/sdk/unstable";
 import { HookCallback } from "@anthropic-ai/claude-agent-sdk";
 import type {
   TaskCreateInput,
@@ -12,55 +7,8 @@ import type {
   TaskUpdateInput,
   TaskUpdateOutput,
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
-import { ClientCapabilities } from "./tool-calls/client-capabilities.js";
-import type { ToolResultBlock } from "./tool-calls/content.js";
-import { AcpToolCallRenderer, type RenderedResult } from "./tool-calls/renderer.js";
 
 export { markdownEscape, toDisplayPath } from "./tool-calls/content.js";
-
-/**
- * The title, kind, content, and locations of a tool use, for a client with the
- * given terminal and patch capabilities. The {@link AcpToolCallRenderer} builds
- * them from the facts of the tool reporter.
- */
-export function toolInfoFromToolUse(
-  toolUse: any,
-  supportsTerminalOutput: boolean = false,
-  cwd?: string,
-  supportsDiffPatch: boolean = false,
-): {
-  title: string;
-  kind: ToolKind;
-  content: ToolCallContent[];
-  locations?: ToolCallLocation[];
-} {
-  const renderer = new AcpToolCallRenderer(
-    new ClientCapabilities(supportsTerminalOutput, false, supportsDiffPatch),
-  );
-  return renderer.toolInfo({ id: toolUse?.id, name: toolUse?.name, input: toolUse?.input }, cwd);
-}
-
-/**
- * The result fields of a tool result, for a client with the given terminal
- * capabilities. The {@link AcpToolCallRenderer} builds them from the facts of
- * the tool reporter.
- */
-export function toolUpdateFromToolResult(
-  toolResult: ToolResultBlock,
-  toolUse: any | undefined,
-  supportsTerminalOutput: boolean = false,
-  toolUseResult?: unknown,
-  preferTerminalOutputDelta: boolean = false,
-): RenderedResult {
-  const renderer = new AcpToolCallRenderer(
-    new ClientCapabilities(supportsTerminalOutput, preferTerminalOutputDelta),
-  );
-  return renderer.resultFields(
-    { id: toolUse?.id, name: toolUse?.name ?? "", input: toolUse?.input },
-    toolResult as Parameters<AcpToolCallRenderer["resultFields"]>[1],
-    toolUseResult,
-  );
-}
 
 export type ClaudePlanEntry = {
   content: string;
@@ -278,11 +226,14 @@ export function applyTaskCreate(
 ): void {
   const taskId = output?.task?.id;
   if (!taskId || !input) return;
+  // The output holds the task as saved, which differs from the input when
+  // Claude Code corrects a malformed call or a PreToolUse hook changes it.
+  // `description` is in outputs since CLI 2.1.317.
   state.set(taskId, {
-    subject: input.subject,
+    subject: output.task.subject ?? input.subject,
     status: "pending",
     activeForm: input.activeForm,
-    description: input.description,
+    description: output.task.description ?? input.description,
   });
 }
 
@@ -305,10 +256,44 @@ export function applyTaskUpdate(state: TaskState, input: TaskUpdateInput | undef
   });
 }
 
+/** The lists of a root session's child sessions (see `childTaskState`), by the root's list. */
+const childTaskStates = new WeakMap<TaskState, Set<TaskState>>();
+const isChildTaskState = new WeakSet<TaskState>();
+
+/**
+ * A new Task* list for a child session of the session whose list is `root`.
+ * Claude Code keeps one list for all the agents of a session, so a TaskList
+ * result holds every agent's tasks, without saying whose: {@link applyTaskList}
+ * gives a child's list only its own tasks, and the root's those of no child.
+ */
+export function childTaskState(root: TaskState): TaskState {
+  const child: TaskState = new Map();
+  isChildTaskState.add(child);
+  let children = childTaskStates.get(root);
+  if (!children) childTaskStates.set(root, (children = new Set()));
+  children.add(child);
+  return child;
+}
+
+/**
+ * Empties a root's list for a new conversation, whose task ids start again at
+ * 1: the lists of its children go too, and the plan that the client holds.
+ */
+export function clearTaskState(state: TaskState): void {
+  state.clear();
+  childTaskStates.delete(state);
+  forgetPublishedTaskPlan(state);
+}
+
 export function applyTaskList(state: TaskState, output: TaskListOutput): void {
   const previous = new Map(state);
+  const children = [...(childTaskStates.get(state) ?? [])];
   state.clear();
   for (const task of output.tasks) {
+    const own = isChildTaskState.has(state)
+      ? previous.has(task.id)
+      : !children.some((child) => child.has(task.id));
+    if (!own) continue;
     const existing = previous.get(task.id);
     state.set(task.id, {
       subject: task.subject,
@@ -460,11 +445,21 @@ export const createPostToolUseHook =
  * a real subject, instead of synthesizing a placeholder with empty content.
  */
 export const createTaskHook =
-  (options: { taskState: TaskState; onChange?: () => Promise<void> }): HookCallback =>
+  (options: {
+    taskState: TaskState;
+    onChange?: () => Promise<void>;
+    /** The child session of the subagent `agentId`, if it has one. */
+    childSession?: (agentId: string) => string | undefined;
+  }): HookCallback =>
   async (input): Promise<{ continue: boolean }> => {
     const taskId =
       "task_id" in input && typeof input.task_id === "string" ? input.task_id : undefined;
     if (!taskId) return { continue: true };
+    // A task of a subagent with a child session is that session's: its
+    // TaskCreate and TaskUpdate results already go to the child's plan. The
+    // child is announced at the subagent's `task_started`, before it runs a
+    // tool; a hook that came before it would still go to the parent's plan.
+    if (input.agent_id && options.childSession?.(input.agent_id)) return { continue: true };
 
     if (input.hook_event_name === "TaskCreated") {
       if (!input.task_subject) return { continue: true };

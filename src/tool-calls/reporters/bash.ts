@@ -1,6 +1,8 @@
-import type { BashInput, BashOutput } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
+import type { BashOutput } from "@anthropic-ai/claude-agent-sdk/sdk-tools.js";
 import type { BetaBashCodeExecutionResultBlock } from "@anthropic-ai/sdk/resources/beta.mjs";
-import { structuredResult, textContent, toAcpContentUpdate } from "../content.js";
+import { taskOutputPaths } from "../../async-tasks.js";
+import { readBackgroundOutput } from "../../background-output.js";
+import { inputString, structuredResult, textContent, toAcpContentUpdate } from "../content.js";
 import type { ToolReporter, ToolResultContext, ToolResultFacts, ToolUseFacts } from "../facts.js";
 
 /**
@@ -19,10 +21,9 @@ export function shellDescription(input: unknown): string | undefined {
 /** Bash and PowerShell: a command whose output goes to the terminal channel. */
 export class BashReporter implements ToolReporter {
   toolUse(input: unknown): ToolUseFacts {
-    const bash = input as BashInput | undefined;
     const description = shellDescription(input);
     return {
-      title: bash?.command ? bash.command : "Terminal",
+      title: inputString(input, "command") ?? "Terminal",
       kind: "execute",
       command: true,
       ...(description ? { display: [textContent(description)] } : {}),
@@ -34,7 +35,13 @@ export class BashReporter implements ToolReporter {
     return context.capabilities.terminalOutput ? this.toolResult(context) : undefined;
   }
 
-  toolResult({ result, structured }: ToolResultContext): ToolResultFacts {
+  toolResult({
+    toolUse,
+    result,
+    structured,
+    running,
+    capabilities,
+  }: ToolResultContext): ToolResultFacts {
     const content = result.content;
     const isError = result.is_error === true;
     // The output comes from one of these forms:
@@ -110,8 +117,19 @@ export class BashReporter implements ToolReporter {
       output = content.map((c: any) => c.text).join("\n");
     }
     if (isError && exitCode === undefined) exitCode = failureExitCode(output);
-    // A backgrounded command is still running: the result only announces it.
-    if (structuredBash?.backgroundTaskId !== undefined) exitCode = undefined;
+    // The result of a backgrounded command only announces it, and names no exit
+    // code. A stored transcript has no structured result, so there only the
+    // `run_in_background` input tells.
+    const input = toolUse.input as { run_in_background?: unknown } | undefined;
+    if (structuredBash ? structuredBash.backgroundTaskId : input?.run_in_background) {
+      exitCode = undefined;
+      // The terminal of a command that ended exits with this result, so it
+      // shows what the command wrote. AIR shows that through its async tasks.
+      if (!running && capabilities.terminalOutput && !capabilities.air.client) {
+        const path = taskOutputPaths(output).at(-1);
+        output = (path && readBackgroundOutput(path)) ?? output;
+      }
+    }
     return {
       command: {
         output,

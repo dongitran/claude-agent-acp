@@ -1,6 +1,7 @@
 import type { ClientCapabilities, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import {
   getSessionMessages,
+  type SDKAPIRetryMessage,
   type SDKAssistantMessageError,
   USAGE_LIMIT_ERROR_PREFIXES,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -23,6 +24,7 @@ export type ClaudeFailureKind =
   | "bad_request"
   | "budget_exhausted"
   | "context_exhausted"
+  | "forbidden"
   | "internal_error"
   | "overloaded"
   | "provider_error"
@@ -53,6 +55,10 @@ export type PublishedSessionFailure = {
    *  subscription guard's reason on an `auth_required` failure. Absent for a
    *  plain sign-out. */
   reason?: string;
+  /** When the quota that refused the turn resets, as RFC 3339, e.g.
+   *  "2026-12-12T02:10:00.000Z": the earliest time a retry can pass. Only on a
+   *  turn that got `-32003` (see `QuotaStatusReporter.exceededReset`). */
+  resetsAt?: string;
   actions: AirSessionFailureAction[];
   recoveryPolicy: SessionFailureRecoveryPolicy;
 };
@@ -64,6 +70,7 @@ type SessionFailureOptions = {
   details?: string;
   severity?: AirSessionFailureSeverity;
   reason?: string;
+  resetsAt?: string;
 };
 
 export type SessionFailureState = {
@@ -91,6 +98,8 @@ const AIR_FAILURE_POLICY: Record<
   {
     category: AirSessionFailureCategory;
     actions: AirSessionFailureAction[];
+    /** The record's `reason`, unless the failure states its own. */
+    reason?: string;
     fallbackTitle: string;
   }
 > = {
@@ -127,6 +136,13 @@ const AIR_FAILURE_POLICY: Record<
     category: "limit",
     actions: ["new_session"],
     fallbackTitle: "This Claude turn reached its configured limit.",
+  },
+  // A 403 that signing in again cannot fix (see `isForbidden`).
+  forbidden: {
+    category: "service",
+    actions: ["retry"],
+    reason: "forbidden",
+    fallbackTitle: "The request to Claude was refused.",
   },
   internal_error: {
     category: "service",
@@ -174,15 +190,13 @@ export function sessionFailureMeta(failure: PublishedSessionFailure) {
     title: failure.title,
     ...(failure.details ? { details: failure.details } : {}),
     ...(failure.reason ? { reason: failure.reason } : {}),
+    ...(failure.resetsAt ? { resetsAt: failure.resetsAt } : {}),
     actions: failure.actions,
   });
 }
 
-/** `getSessionMessages` deliberately exposes only the API message and strips
- *  transcript-level `error` / `isApiErrorMessage` fields. The SDK exports the
- *  exact stable prefixes used by its synthetic usage-limit errors, so replay
- *  can recover this one typed failure without matching arbitrary model prose. */
-export function assistantMessageText(apiMessage: unknown): string | undefined {
+/** Joins the text blocks of an API message, leaving out non-text content. */
+export function messageText(apiMessage: unknown): string | undefined {
   if (!apiMessage || typeof apiMessage !== "object") return undefined;
   const { content } = apiMessage as { content?: unknown };
   if (typeof content === "string") return content || undefined;
@@ -202,11 +216,15 @@ export function assistantMessageText(apiMessage: unknown): string | undefined {
   return text || undefined;
 }
 
+/** `getSessionMessages` deliberately exposes only the API message and strips
+ *  transcript-level `error` / `isApiErrorMessage` fields. The SDK exports the
+ *  exact stable prefixes used by its synthetic usage-limit errors, so replay
+ *  can recover this one typed failure without matching arbitrary model prose. */
 export function isSyntheticUsageLimitMessage(apiMessage: unknown): boolean {
   if (!apiMessage || typeof apiMessage !== "object") return false;
   const { model } = apiMessage as { model?: unknown };
   if (model !== "<synthetic>") return false;
-  const text = assistantMessageText(apiMessage);
+  const text = messageText(apiMessage);
   if (!text) return false;
   return USAGE_LIMIT_ERROR_PREFIXES.some((prefix) => text.startsWith(prefix));
 }
@@ -218,7 +236,7 @@ export function activeUsageLimitMessage(
   for (const message of messages) {
     if (message.type !== "assistant" || message.parent_tool_use_id !== null) continue;
     if (isSyntheticUsageLimitMessage(message.message)) {
-      const title = assistantMessageText(message.message);
+      const title = messageText(message.message);
       if (title) active = { uuid: message.uuid, title };
       continue;
     }
@@ -361,6 +379,7 @@ export class SessionFailureController {
     if (!this.isSupported() || !this.isCurrent()) return undefined;
     const policy = AIR_FAILURE_POLICY[kind];
     const title = failureOptions.title || policy.fallbackTitle;
+    const reason = failureOptions.reason ?? policy.reason;
     if (kind === "advisory") {
       const id =
         this.state.lastNotice?.title === title
@@ -396,7 +415,8 @@ export class SessionFailureController {
       severity: failureOptions.severity ?? "error",
       title,
       ...(failureOptions.details ? { details: failureOptions.details } : {}),
-      ...(failureOptions.reason ? { reason: failureOptions.reason } : {}),
+      ...(reason ? { reason } : {}),
+      ...(failureOptions.resetsAt ? { resetsAt: failureOptions.resetsAt } : {}),
       actions: failureOptions.severity === "warning" ? [] : policy.actions,
       recoveryPolicy: sessionFailureRecoveryPolicy(
         kind,
@@ -446,11 +466,112 @@ export class SessionFailureController {
   }
 }
 
+/** Formats a wait in whole seconds, at least 1s: `8000` → `"8s"`. */
+function retrySeconds(ms: number): string {
+  return `${Math.max(1, Math.round(ms / 1000))}s`;
+}
+
+/** The wait before the next attempt: `0` → `"now"`, `8000` → `"in 8s"`, and
+ *  from 120 s whole minutes rounded up: `1_800_000` → `"in 30m"`. The CLI sends
+ *  `0` for a `no_response` retry and minutes for a background rate-limit wait. */
+function nextAttemptDelay(ms: number): string {
+  const seconds = Math.round(ms / 1000);
+  if (seconds <= 0) return "now";
+  if (seconds < 120) return `in ${seconds}s`;
+  return `in ${Math.ceil(ms / 60_000)}m`;
+}
+
+/** Plain-English names of the SDK error kinds. `unknown` has none: it adds
+ *  nothing to the HTTP status or the connection error. */
+const RETRY_ERROR_KIND_LABELS: Record<Exclude<SDKAssistantMessageError, "unknown">, string> = {
+  authentication_failed: "authentication failed",
+  oauth_org_not_allowed: "organization not allowed",
+  account_on_hold: "account on hold",
+  verification_required: "verification required",
+  billing_error: "billing error",
+  rate_limit: "rate limited",
+  overloaded: "overloaded",
+  invalid_request: "invalid request",
+  model_not_found: "model not found",
+  server_error: "server error",
+  max_output_tokens: "output token limit",
+  cloud_credential_error: "cloud credential error",
+};
+
+/** The `api_retry` message fields the warning reads. `error` is optional
+ *  because an older CLI can omit it; the warning then treats it as `unknown`. */
+type ApiRetryWarningInput = Pick<
+  SDKAPIRetryMessage,
+  "attempt" | "max_retries" | "error_status" | "retry_delay_ms" | "no_response"
+> & { error?: SDKAssistantMessageError };
+
+/** The cause of a retry. A null `error_status` with a kind is not always a
+ *  lost connection: the CLI maps an SSE `overloaded_error` event after HTTP 200
+ *  to `overloaded` with no status. */
+function apiRetryCause(message: ApiRetryWarningInput): string {
+  const kind = message.error ?? "unknown";
+  const label =
+    kind === "unknown"
+      ? undefined
+      : (RETRY_ERROR_KIND_LABELS[kind] ?? String(kind).replaceAll("_", " "));
+  if (message.error_status !== null) {
+    return `HTTP ${message.error_status}${label ? ` (${label})` : ""}.`;
+  }
+  return label ? `No HTTP status (${label}).` : "Connection error: no HTTP response.";
+}
+
+/** The title and the `details` of an `api_retry` warning. The title says the
+ *  attempt and, for a `no_response` retry, how long the CLI waited and will
+ *  wait. The details say the cause and the wait before the next attempt, e.g.
+ *  "HTTP 529 (overloaded). Next attempt in 8s." The details do not repeat the
+ *  `no_response` wait. */
+export function apiRetryWarning(message: ApiRetryWarningInput): {
+  title: string;
+  details: string;
+} {
+  // `no_response` (SDK 0.3.261+): the API sent no response headers
+  // within the first-byte window, so this retry waits longer for
+  // them. Say so — "attempt 1 of 1" alone reads like a final
+  // failure, and the wait is what the user is about to sit through.
+  const noResponse = message.no_response
+    ? ` No response after ${retrySeconds(message.no_response.waited_ms)}; waiting up to ${retrySeconds(message.no_response.retry_wait_ms)}.`
+    : "";
+  const title =
+    message.error_status === null
+      ? `Reconnecting to Claude, attempt ${message.attempt} of ${message.max_retries}.${noResponse}`
+      : `Retrying Claude, attempt ${message.attempt} of ${message.max_retries}.${noResponse}`;
+  const delay = nextAttemptDelay(message.retry_delay_ms);
+  return { title, details: `${apiRetryCause(message)} Next attempt ${delay}.` };
+}
+
+/** How a failed request was answered: its HTTP status, and Claude Code's text for the failure. */
+type FailedResponse = { status?: number | null; text?: string };
+
+/**
+ * Whether the request was refused for something other than the sign-in. Claude
+ * Code reports `authentication_failed` for a 403 as for a 401. But a 403 also
+ * comes from a firewall in front of the API, such as Cloudflare's "Attention
+ * Required!" page, and from the access rules of a gateway or a cloud provider,
+ * and these refuse the request after a new sign-in too. A new sign-in fixes
+ * only the 403 of a revoked token, which Claude Code's text names ("OAuth token
+ * revoked. Please log in again or contact your administrator.").
+ */
+function isForbidden(
+  errorKind: SDKAssistantMessageError | undefined,
+  { status, text }: FailedResponse,
+): boolean {
+  return (
+    errorKind === "authentication_failed" && status === 403 && !/\brevoked\b/i.test(text ?? "")
+  );
+}
+
 export function providerFailureCategory(
   errorKind?: SDKAssistantMessageError,
   isUsageLimit = false,
+  response: FailedResponse = {},
 ): ClaudeFailureKind {
   if (isUsageLimit) return "quota_exhausted";
+  if (isForbidden(errorKind, response)) return "forbidden";
   switch (errorKind) {
     case "authentication_failed":
     case "oauth_org_not_allowed":

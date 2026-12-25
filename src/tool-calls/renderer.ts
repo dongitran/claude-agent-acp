@@ -16,10 +16,16 @@ import {
 import { exitPlanModeRawOutput } from "../exit-plan.js";
 import { isAbortedToolResult, type ToolResultMeta } from "../tool-result-meta.js";
 import { ClientCapabilities } from "./client-capabilities.js";
-import { resultText, textContent, toAcpContentUpdate, toolResponseMarkers } from "./content.js";
+import {
+  markdownEscape,
+  resultText,
+  textContent,
+  toAcpContentUpdate,
+  toolResponseMarkers,
+} from "./content.js";
 import type { ToolResultContext, ToolResultFacts, ToolUse, ToolUseFacts } from "./facts.js";
 import { reporterFor } from "./reporters/index.js";
-import { resolveSkillPath } from "./reporters/interaction.js";
+import { mcpToolName, resolveSkillPath } from "./reporters/interaction.js";
 import { shellDescription } from "./reporters/bash.js";
 import { grepPath } from "./reporters/search.js";
 
@@ -30,15 +36,47 @@ const PLAN_FILE_CLEAR_SUFFIX = ":plan-file-clear";
 
 /**
  * ACP v2's `cancelled` tool call status. v1's statuses have no such value, and
- * the agent builds its reports in v1 types, so it travels as a v1 status. Only
- * a v2 client gets it, and the v2 surface sends it as it is
+ * the shared mapping builds its reports in v1 types, so it travels as a v1
+ * status. Only a v2 client gets it, and the v2 core sends it as it is
  * (`src/v2/tool-call.ts`).
  */
-const V2_CANCELLED = "cancelled" as unknown as ToolCallStatus;
+export const V2_CANCELLED = "cancelled" as unknown as ToolCallStatus;
 
 /** Whether `status` ends a tool call: `completed`, `failed`, or, on v2, `cancelled`. */
 export function isFinalToolCallStatus(status: ToolCallStatus | null | undefined): boolean {
   return status === "completed" || status === "failed" || status === V2_CANCELLED;
+}
+
+/**
+ * The tool call that a `tool_progress` beat reports on, of the calls the
+ * client holds (`held`), or undefined for a beat to drop.
+ *
+ * Not every beat reports under the id of a call the client has seen: a tool's
+ * heartbeat derives `<tool_use_id>-heartbeat-<n>`, and the `agent_api_retry`
+ * beats behind `subagentRetry` report under `agent_<assistant_message_id>`.
+ * Forwarding those ids leaves the client resolving a call it was never told
+ * about (#851). The SDK stamps `parent_tool_use_id` with the id of the
+ * executing tool on them, so they go to that call. A beat under the id of a
+ * held call keeps it: a subagent's `bash_progress`, whose parent is the Agent
+ * call that spawned it.
+ *
+ * Dropped:
+ * - a beat for a call the client does not hold: never announced, or returned
+ *   (an id leaves `held` at its tool result, so a late beat cannot reopen it);
+ * - the heartbeat of a hook that runs long (`hook-<event>-<id>-heartbeat-<n>`,
+ *   since Claude Code 2.1.323). Its `tool_name` is the hook event and its
+ *   elapsed time is the hook's. For a PreToolUse or PostToolUse hook its
+ *   `parent_tool_use_id` is the tool call, which is not running then: sent on,
+ *   it would name the call `PreToolUse` and restart its elapsed time.
+ */
+export function progressToolCallId(
+  beat: { tool_use_id: string; parent_tool_use_id: string | null },
+  held: ReadonlySet<string>,
+): string | undefined {
+  if (held.has(beat.tool_use_id)) return beat.tool_use_id;
+  if (beat.tool_use_id.startsWith("hook-")) return undefined;
+  const parent = beat.parent_tool_use_id;
+  return parent !== null && held.has(parent) ? parent : undefined;
 }
 
 /** The `_meta` of a tool call report. */
@@ -84,7 +122,7 @@ export type ToolUpdateMeta = {
          SKILL.md when it could be located on disk. */
       skill?: { name: string; path?: string };
       /* For MCP tool calls: the normalized server name and the tool name, so
-         a client need not parse the `mcp__<server>__<tool>` title. */
+         a client need not parse the `mcp__<server>__<tool>` name. */
       mcp?: { server: string; tool: string };
       [key: string]: unknown;
     };
@@ -351,12 +389,19 @@ export class AcpToolCallRenderer {
   }
 
   /** The facts of a tool result. */
-  resultFacts(toolUse: ToolUse, result: ResultBlock, structured?: unknown): ToolResultFacts {
+  resultFacts(
+    toolUse: ToolUse,
+    result: ResultBlock,
+    structured?: unknown,
+    options: { running?: boolean; outputFilePath?: string } = {},
+  ): ToolResultFacts {
     const reporter = reporterFor(toolUse.name);
     const context: ToolResultContext = {
       toolUse,
       result,
       structured,
+      running: options.running,
+      outputFilePath: options.outputFilePath,
       capabilities: this.capabilities,
     };
     const content = result.content;
@@ -427,7 +472,7 @@ export class AcpToolCallRenderer {
               type: "content",
               content: {
                 type: "text",
-                text: `\`\`\`console\n${command.output.trimEnd()}\n\`\`\``,
+                text: markdownEscape(command.output.trimEnd(), "console"),
               },
             },
           ],
@@ -444,9 +489,15 @@ export class AcpToolCallRenderer {
   result(
     toolUse: ToolUse,
     result: ResultBlock,
-    options: { structured?: unknown; nonExecution?: ToolResultMeta; cancelled?: boolean } = {},
+    options: {
+      structured?: unknown;
+      nonExecution?: ToolResultMeta;
+      cancelled?: boolean;
+      running?: boolean;
+      outputFilePath?: string;
+    } = {},
   ): ToolCallUpdate[] {
-    const facts = this.resultFacts(toolUse, result, options.structured);
+    const facts = this.resultFacts(toolUse, result, options.structured, options);
     const { _meta: resultMeta, ...fields } = this.fieldsOfResult(toolUse, result, facts);
     // AIR shows a read or a search that names a path as the list of viewed
     // files. That view does not show the text of the result, so it stays out.
@@ -491,7 +542,9 @@ export class AcpToolCallRenderer {
     updates.push({
       _meta: {
         claudeCode: { toolName: toolUse.name, ...(options.nonExecution ?? {}) },
-        ...(resultMeta?.terminal_exit ? { terminal_exit: resultMeta.terminal_exit } : {}),
+        ...(resultMeta?.terminal_exit && !options.running
+          ? { terminal_exit: resultMeta.terminal_exit }
+          : {}),
       } satisfies ToolUpdateMeta,
       toolCallId: toolUse.id,
       sessionUpdate: "tool_call_update",
@@ -654,21 +707,31 @@ export class AcpToolCallRenderer {
    * client `failed`, since v1 has no `cancelled`. If Claude Code ran it but
    * returned no result, it failed, unless a `session/cancel` ended the turn
    * (`cancelled`): the cancel stopped the run, so a v2 client gets `cancelled`
-   * for it too. The report does not end the call's terminal: see {@link terminalExit}.
+   * for it too. The same goes for a call that Claude Code stopped when it took
+   * back the message that made it (`retracted`, see `RetractedToolCalls`),
+   * which closes when that is known, before the turn ends. The report does not
+   * end the call's terminal: see {@link terminalExit}.
    */
-  unfinished(call: { toolCallId: string; ran: boolean; cancelled?: boolean }): ToolCallUpdate {
-    const stopped = !call.ran || call.cancelled === true;
+  unfinished(call: {
+    toolCallId: string;
+    ran: boolean;
+    cancelled?: boolean;
+    retracted?: boolean;
+  }): ToolCallUpdate {
+    const stopped = !call.ran || call.cancelled === true || call.retracted === true;
     return {
       sessionUpdate: "tool_call_update",
       toolCallId: call.toolCallId,
       status: stopped && this.capabilities.v2 ? V2_CANCELLED : "failed",
       content: [
         textContent(
-          !call.ran
-            ? "Claude stopped this tool call before it ran."
-            : call.cancelled
-              ? "The turn was cancelled before this tool call returned a result."
-              : "Claude ended the turn without returning a result for this tool.",
+          call.retracted
+            ? "Claude Code replaced the response that made this tool call, and stopped the call. If it had started, some of its effects may have happened."
+            : !call.ran
+              ? "Claude stopped this tool call before it ran."
+              : call.cancelled
+                ? "The turn was cancelled before this tool call returned a result."
+                : "Claude ended the turn without returning a result for this tool.",
         ),
       ],
     };
@@ -792,22 +855,6 @@ export class AcpToolCallRenderer {
     if (mcp) meta = withAirMeta(meta, AIR_MCP_KEY, mcp);
     return meta as ToolUpdateMeta;
   }
-}
-
-/**
- * Splits `mcp__<server>__<tool>` the way Claude Code does: the server is the
- * segment up to the next `__`, the tool is the whole rest. `server` is the
- * normalized name, not the config key.
- */
-export function mcpToolName(name: string): { server: string; tool: string } | undefined {
-  const prefix = "mcp__";
-  if (!name.startsWith(prefix)) return undefined;
-  const rest = name.slice(prefix.length);
-  const separator = rest.indexOf("__");
-  if (separator <= 0) return undefined;
-  const tool = rest.slice(separator + 2);
-  if (!tool) return undefined;
-  return { server: rest.slice(0, separator), tool };
 }
 
 /** The input with the path of the plan file in place of the plan text. */
