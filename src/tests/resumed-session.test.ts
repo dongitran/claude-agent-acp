@@ -1,9 +1,23 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
+import { mkdir, mkdtemp, open, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  transcriptAssistant,
+  transcriptCompactBoundary,
+  transcriptCompactSummary,
+  transcriptUser,
+  writeTranscript,
+} from "./helpers.js";
 import os from "node:os";
 import path from "node:path";
-import { readResumedTail, resumedModelFromTranscript } from "../resumed-session.js";
+import {
+  findTranscript,
+  readHistoryAcrossCompactions,
+  readResumedTail,
+  readTranscriptEntries,
+  readTranscriptEntriesOf,
+  resumedModelFromTranscript,
+} from "../resumed-session.js";
 
 function assistant(
   model: unknown,
@@ -51,6 +65,55 @@ describe("resumedModelFromTranscript", () => {
   });
 });
 
+describe("readTranscriptEntriesOf", () => {
+  it("preserves Unicode separators and records spanning UTF-8 chunks without a final LF", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-"));
+    try {
+      const file = path.join(directory, "session.jsonl");
+      const records = [
+        { type: "user", text: "before" },
+        { type: "assistant", text: "line\u2028paragraph\u2029" + "🙂".repeat(20_000) },
+      ];
+      await writeFile(file, records.map((record) => JSON.stringify(record)).join("\n"));
+      const handle = await open(file, "r");
+      const onMalformedLine = vi.fn();
+      try {
+        expect(
+          await readTranscriptEntriesOf(file, handle, (await handle.stat()).size, {
+            onMalformedLine,
+          }),
+        ).toEqual(records);
+        expect(onMalformedLine).not.toHaveBeenCalled();
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("defers records appended after the captured size", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-history-"));
+    try {
+      const file = path.join(directory, "session.jsonl");
+      const first = { type: "user", uuid: "first" };
+      const later = { type: "assistant", uuid: "later" };
+      await writeFile(file, JSON.stringify(first) + "\n");
+      const handle = await open(file, "a+");
+      try {
+        const { size } = await handle.stat();
+        await handle.appendFile(JSON.stringify(later) + "\n");
+        expect(await readTranscriptEntriesOf(file, handle, size)).toEqual([first]);
+      } finally {
+        await handle.close();
+      }
+      expect(await readTranscriptEntries(file)).toEqual([first, later]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("readResumedTail", () => {
   let configDir: string;
   let originalConfigDir: string | undefined;
@@ -76,6 +139,24 @@ describe("readResumedTail", () => {
     );
   }
 
+  it("finds a readable transcript after a project lookup fails", async () => {
+    const loop = path.join(configDir, "projects", "-a");
+    await mkdir(path.dirname(loop), { recursive: true });
+    await symlink(loop, loop);
+    await expect(findTranscript("stored", { strict: true })).rejects.toMatchObject({
+      code: "ELOOP",
+    });
+    await transcript("stored", []);
+    expect(await findTranscript("stored", { strict: true })).toBe(
+      path.join(configDir, "projects", "-workspace", "stored.jsonl"),
+    );
+  });
+
+  it("finds no transcript outside the project directories", async () => {
+    await transcript("../../outside", []);
+    expect(await findTranscript("../../outside")).toBeUndefined();
+  });
+
   const record = (model: string, extra: object = {}) => ({
     type: "assistant",
     uuid: crypto.randomUUID(),
@@ -83,6 +164,17 @@ describe("readResumedTail", () => {
     ...extra,
   });
   const userLine = (text: string) => ({ type: "user", message: { role: "user", content: text } });
+
+  it("skips empty transcript copies in global lookup", async () => {
+    const projects = path.join(configDir, "projects");
+    for (const directory of ["-workspace", "-empty"])
+      await mkdir(path.join(projects, directory), { recursive: true });
+    const [empty, nonempty] = await readdir(projects);
+    await writeFile(path.join(projects, empty!, "copied.jsonl"), "");
+    const selected = path.join(projects, nonempty!, "copied.jsonl");
+    await writeFile(selected, JSON.stringify(record("claude-opus-5")) + "\n");
+    expect(await findTranscript("copied")).toBe(selected);
+  });
 
   it("reads the last real main-thread model across many backward reads", async () => {
     // The model record is followed by about 3 MB of later records.
@@ -201,5 +293,277 @@ describe("readResumedTail", () => {
     await transcript("no-mode", [userLine("hello"), record("claude-opus-5")]);
 
     expect(await readResumedTail("no-mode")).toEqual({ model: "claude-opus-5" });
+  });
+});
+
+describe("readHistoryAcrossCompactions", () => {
+  const sessionId = "33333333-3333-4333-8333-333333333333";
+  let configDir: string;
+  let originalConfigDir: string | undefined;
+
+  beforeEach(async () => {
+    configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-compacted-"));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+  });
+
+  afterEach(async () => {
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    await rm(configDir, { recursive: true, force: true });
+  });
+
+  const transcript = (records: Record<string, unknown>[], project = "-workspace") =>
+    writeTranscript(path.join(configDir, "projects", project), sessionId, records);
+  const user = transcriptUser;
+  const assistant = transcriptAssistant;
+  const boundary = transcriptCompactBoundary;
+  const summary = (uuid: string) => transcriptCompactSummary(uuid, `Summary ${uuid}`);
+
+  const texts = (messages: SessionMessage[]) =>
+    messages.map((message) => {
+      const content = (message.message as { content: unknown }).content;
+      return typeof content === "string" ? content : (content as { text: string }[])[0]!.text;
+    });
+
+  it("reads the messages before each compaction", async () => {
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "a1"),
+      summary("s1"),
+      user("u2", "next"),
+      assistant("a2", "Next"),
+      boundary("b2", "a2"),
+      summary("s2"),
+      user("u3", "identify yourself"),
+      assistant("a3", "Claude"),
+    ]);
+
+    // getSessionMessages stops at the last boundary.
+    const chain = await getSessionMessages(sessionId);
+    expect(texts(chain)).toEqual(["Summary s2", "identify yourself", "Claude"]);
+    expect(texts(await readHistoryAcrossCompactions(sessionId, chain))).toEqual([
+      "hi",
+      "Hello",
+      "Summary s1",
+      "next",
+      "Next",
+      "Summary s2",
+      "identify yourself",
+      "Claude",
+    ]);
+  });
+
+  it("keeps the messages that a compaction preserved where they were said", async () => {
+    // Claude Code 2.1.293 keeps u2 and a2 in the context after the summary,
+    // and records them in both forms of preserved-message metadata.
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      user("u2", "keep this"),
+      assistant("a2", "Kept"),
+      boundary("b1", "a2", {
+        preservedSegment: { headUuid: "u2", anchorUuid: "s1", tailUuid: "a2" },
+        preservedMessages: { anchorUuid: "s1", uuids: ["u2", "a2"] },
+      }),
+      summary("s1"),
+      user("u3", "after"),
+      assistant("a3", "After"),
+    ]);
+
+    // getSessionMessages moves the preserved messages after the summary.
+    const chain = await getSessionMessages(sessionId);
+    expect(texts(chain)).toEqual(["Summary s1", "keep this", "Kept", "after", "After"]);
+    expect(texts(await readHistoryAcrossCompactions(sessionId, chain))).toEqual([
+      "hi",
+      "Hello",
+      "keep this",
+      "Kept",
+      "Summary s1",
+      "after",
+      "After",
+    ]);
+  });
+
+  it("links a boundary whose parent is not in the transcript to the last preserved message", async () => {
+    // Claude Code lists "missing" in `allUuids`, but does not write it.
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "missing", {
+        preservedSegment: { headUuid: "a1", anchorUuid: "s1", tailUuid: "a1" },
+        preservedMessages: { anchorUuid: "s1", uuids: ["a1"], allUuids: ["a1", "missing"] },
+      }),
+      summary("s1"),
+      user("u2", "identify yourself"),
+      assistant("a2", "Claude"),
+    ]);
+    const chain = await getSessionMessages(sessionId);
+    const log = vi.fn();
+    const error = vi.fn();
+
+    expect(texts(await readHistoryAcrossCompactions(sessionId, chain, { log, error }))).toEqual([
+      "hi",
+      "Hello",
+      "Summary s1",
+      "identify yourself",
+      "Claude",
+    ]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("linking it to the last preserved"));
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("keeps the link and logs when neither the parent nor the last preserved message is in the transcript", async () => {
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "missing"),
+      summary("s1"),
+      user("u2", "identify yourself"),
+    ]);
+    const chain = await getSessionMessages(sessionId);
+    const error = vi.fn();
+    const onIncomplete = vi.fn();
+
+    expect(
+      texts(
+        await readHistoryAcrossCompactions(sessionId, chain, { log: () => {}, error }, undefined, {
+          onIncomplete,
+        }),
+      ),
+    ).toEqual(["Summary s1", "identify yourself"]);
+    expect(onIncomplete).toHaveBeenCalledWith();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("leaving out the history"));
+  });
+
+  it("keeps the link of a fork's first boundary, whose preserved messages come after it", async () => {
+    // A fork starts at the boundary; the kept messages follow the summary.
+    await transcript([
+      boundary("b1", "missing", {
+        preservedSegment: { headUuid: "h1", anchorUuid: "s1", tailUuid: "t1" },
+        preservedMessages: {
+          anchorUuid: "s1",
+          uuids: ["h1", "t1"],
+          allUuids: ["h1", "t1", "missing"],
+        },
+      }),
+      { ...summary("s1"), parentUuid: "b1" },
+      { ...assistant("h1", "Kept head"), parentUuid: "s1" },
+      { ...assistant("t1", "Kept tail"), parentUuid: "h1" },
+      { ...user("u2", "next"), parentUuid: "t1" },
+      { ...assistant("a2", "Next"), parentUuid: "u2" },
+      boundary("b2", "a2"),
+      { ...summary("s2"), parentUuid: "b2" },
+      { ...user("u3", "identify yourself"), parentUuid: "s2" },
+    ]);
+    const chain = await getSessionMessages(sessionId);
+    const log = vi.fn();
+    const error = vi.fn();
+
+    expect(texts(await readHistoryAcrossCompactions(sessionId, chain, { log, error }))).toEqual([
+      "Summary s1",
+      "Kept head",
+      "Kept tail",
+      "next",
+      "Next",
+      "Summary s2",
+      "identify yourself",
+    ]);
+    expect(log).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("returns the chain of a session without a compaction as it is", async () => {
+    await transcript([user("u1", "hi"), assistant("a1", "Hello")]);
+
+    const chain = await getSessionMessages(sessionId);
+    expect(await readHistoryAcrossCompactions(sessionId, chain)).toBe(chain);
+  });
+
+  it("ends at the last message of the chain it was given", async () => {
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "a1"),
+      summary("s1"),
+      user("u2", "identify yourself"),
+    ]);
+    const chain = await getSessionMessages(sessionId);
+    // Claude Code appends a response after the first read.
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "a1"),
+      summary("s1"),
+      user("u2", "identify yourself"),
+      assistant("a2", "Claude"),
+    ]);
+
+    expect(texts(await readHistoryAcrossCompactions(sessionId, chain))).toEqual([
+      "hi",
+      "Hello",
+      "Summary s1",
+      "identify yourself",
+    ]);
+  });
+
+  it.each([
+    ["the transcript is gone", async () => rm(configDir, { recursive: true, force: true })],
+    [
+      "the transcript no longer has the last message",
+      () =>
+        transcript([
+          user("u1", "hi"),
+          assistant("a1", "Hello"),
+          boundary("b1", "a1"),
+          summary("s1"),
+          user("u9", "other"),
+        ]),
+    ],
+  ])("returns the chain and logs when %s", async (_case, change) => {
+    await transcript([
+      user("u1", "hi"),
+      assistant("a1", "Hello"),
+      boundary("b1", "a1"),
+      summary("s1"),
+      user("u2", "identify yourself"),
+    ]);
+    const chain = await getSessionMessages(sessionId);
+    await change();
+    const error = vi.fn();
+
+    expect(await readHistoryAcrossCompactions(sessionId, chain, { log: () => {}, error })).toBe(
+      chain,
+    );
+    expect(error).toHaveBeenCalledOnce();
+  });
+
+  it("reads the transcript in the project directory it is given", async () => {
+    await transcript(
+      [
+        user("u1", "elsewhere"),
+        assistant("a1", "Elsewhere"),
+        boundary("b1", "a1"),
+        summary("s1"),
+        user("u2", "identify yourself"),
+      ],
+      "-a-other",
+    );
+    await transcript(
+      [
+        user("u1", "hi"),
+        assistant("a1", "Hello"),
+        boundary("b1", "a1"),
+        summary("s1"),
+        user("u2", "identify yourself"),
+      ],
+      "-z-workspace",
+    );
+    const chain = await getSessionMessages(sessionId, { dir: "/z/workspace" });
+
+    expect(
+      texts(await readHistoryAcrossCompactions(sessionId, chain, undefined, "/z/workspace")),
+    ).toEqual(["hi", "Hello", "Summary s1", "identify yourself"]);
   });
 });

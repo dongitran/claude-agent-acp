@@ -11,9 +11,10 @@ import type {
   PermissionMode,
   PermissionResult,
   Query,
+  Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AIR_KIND_KEY, airOnlyMeta } from "./air-extension.js";
-import { resolvePermissionMode } from "./permissions/modes.js";
+import { autoModeDisabled, resolvePermissionMode } from "./permissions/modes.js";
 import {
   noticeOrTranscriptUpdate,
   noticeTranscriptText,
@@ -66,44 +67,118 @@ type ModeConfigSession = SessionMode & {
   configOptions: SessionConfigOption[];
 };
 
-type InitializeSessionModeParams = {
-  query: Pick<Query, "setPermissionMode">;
-  requestedMode: PermissionMode;
-  currentModelInfo?: ModelInfo;
-  currentModelId: string;
+/** Which optional modes the session's mode catalog offers. */
+export type ModeAvailability = {
   /** When false, bypassPermissions is omitted from the mode catalog. */
   allowBypass: boolean;
+  /** When false (`disableAutoMode: "disable"` in settings), auto is omitted. */
+  allowAuto: boolean;
 };
+
+type InitializeSessionModeParams = ModeAvailability & {
+  query: Pick<Query, "setPermissionMode">;
+  requestedMode: PermissionMode;
+  /** The mode is the built-in default: no request, transcript or setting chose it. */
+  builtInDefault?: boolean;
+  /**
+   * The mode the query was started in, when `requestedMode` was decided after
+   * that (see {@link startModeUnderPolicy}). Without it, `requestedMode`.
+   */
+  startedIn?: PermissionMode;
+  currentModelInfo?: ModelInfo;
+  currentModelId: string;
+};
+
+/** The modes a session offers and the mode it starts in. */
+export type StartMode = ModeAvailability & { mode: PermissionMode; builtInDefault: boolean };
 
 /**
  * The permission mode a new Claude query starts in.
  *
  * An explicit mode wins. A resume or a load continues in the mode of the last
- * user record of the transcript. If that mode is unknown or not available now,
- * for example bypass, the session starts in `defaultMode` of the settings.
+ * user record of the transcript, but not in `bypassPermissions`: the user can
+ * have left it after that prompt, which the transcript does not record. Claude
+ * Code's terminal does not resume in it either. For bypass, and for a mode
+ * absent from the session's mode catalog, use an available `defaultMode` from
+ * settings, or `default` when that setting is unavailable too.
+ *
+ * With no `defaultMode` set, the session starts in `auto` when the catalog
+ * offers it and in `default` otherwise (`builtInDefault: true`), like an
+ * interactive Claude Code session. Claude Code also starts organizations with
+ * the HIPAA configuration in `default`; the SDK does not report that
+ * configuration, so those sessions start in `auto` here.
  */
 export function resolveInitialPermissionMode(
   sources: { explicit?: PermissionMode; resumed?: string; defaultMode?: unknown },
   logger: { error: (...args: unknown[]) => void },
-  allowBypass: boolean,
-): PermissionMode {
+  availability: ModeAvailability,
+): { mode: PermissionMode; builtInDefault: boolean } {
+  const { allowBypass } = availability;
+  const available = (mode: string) =>
+    buildAvailableModes(availability).some((entry) => entry.id === mode);
   if (sources.explicit !== undefined) {
-    return resolvePermissionMode(sources.explicit, logger, allowBypass);
+    return {
+      mode: resolvePermissionMode(sources.explicit, logger, allowBypass),
+      builtInDefault: false,
+    };
   }
-  if (sources.resumed !== undefined) {
-    let rejected = false;
-    const mode = resolvePermissionMode(
-      sources.resumed,
-      { error: () => (rejected = true) },
-      allowBypass,
-    );
-    if (!rejected) return mode;
+  if (sources.resumed !== undefined && sources.resumed !== "bypassPermissions") {
+    if (available(sources.resumed)) {
+      return { mode: sources.resumed as PermissionMode, builtInDefault: false };
+    }
     logger.error(
       `Ignoring permission mode "${sources.resumed}" of the resumed transcript: ` +
         `not available in this session.`,
     );
   }
-  return resolvePermissionMode(sources.defaultMode, logger, allowBypass);
+  if (sources.defaultMode === undefined) {
+    return { mode: available("auto") ? "auto" : "default", builtInDefault: true };
+  }
+  const configuredMode = resolvePermissionMode(sources.defaultMode, logger, allowBypass);
+  // A rejected transcript mode falls back only to a mode this session can offer.
+  if (sources.resumed !== undefined && !available(configuredMode)) {
+    return { mode: "default", builtInDefault: false };
+  }
+  return { mode: configuredMode, builtInDefault: false };
+}
+
+/**
+ * The start mode of a query that already runs in `started.mode`, decided
+ * again under settings that include the policy Claude Code reported after it
+ * started (see `SettingsManager.followCliPolicy`). That policy can turn off
+ * a mode that the query was started with, or name another
+ * `permissions.defaultMode`. A mode that was off at the start stays off: the
+ * SDK's bypass flag was set then. `started` itself when the policy changes
+ * none of these. `SessionModeManager.initialize` sets another mode on the
+ * query (`startedIn`).
+ */
+export function startModeUnderPolicy(
+  started: StartMode,
+  sources: { explicit?: PermissionMode; resumed?: string },
+  settings: { atStart: Settings; withPolicy: Settings },
+  logger: { error: (...args: unknown[]) => void },
+): StartMode {
+  const { atStart, withPolicy } = settings;
+  const availability: ModeAvailability = {
+    allowBypass:
+      started.allowBypass && withPolicy.permissions?.disableBypassPermissionsMode !== "disable",
+    allowAuto: started.allowAuto && !autoModeDisabled(withPolicy),
+  };
+  if (
+    availability.allowBypass === started.allowBypass &&
+    availability.allowAuto === started.allowAuto &&
+    withPolicy.permissions?.defaultMode === atStart.permissions?.defaultMode
+  ) {
+    return started;
+  }
+  return {
+    ...availability,
+    ...resolveInitialPermissionMode(
+      { ...sources, defaultMode: withPolicy.permissions?.defaultMode },
+      logger,
+      availability,
+    ),
+  };
 }
 
 /** Owns session-mode policy and the ACP/SDK synchronization it requires. */
@@ -113,36 +188,54 @@ export class SessionModeManager<S extends SessionMode> {
   async initialize({
     query,
     requestedMode,
+    builtInDefault = false,
+    startedIn = requestedMode,
     currentModelInfo,
     currentModelId,
     allowBypass,
+    allowAuto,
   }: InitializeSessionModeParams): Promise<{
     modes: SessionModeState;
     autoModeFallbackWarningPending: boolean;
   }> {
-    const availableModes = this.buildAvailableModes(allowBypass);
+    const availableModes = buildAvailableModes(
+      { allowBypass, allowAuto },
+      this.options.airClient?.() ?? false,
+    );
     let effectiveMode = requestedMode;
     let autoModeFallbackWarningPending = false;
 
-    if (
+    const autoUnsupported =
       effectiveMode === "auto" &&
       currentModelInfo !== undefined &&
-      currentModelInfo.supportsAutoMode !== true
-    ) {
-      this.options.logError(
-        `permissions.defaultMode "auto" is not available for model ` +
-          `"${currentModelId}"; falling back to "${AUTO_MODE_FALLBACK}".`,
-      );
-      effectiveMode = AUTO_MODE_FALLBACK;
-      autoModeFallbackWarningPending = true;
-      await this.trySyncMode(query, effectiveMode, "Failed to sync clamped permissionMode to SDK:");
-    } else if (!this.isAvailable(availableModes, effectiveMode)) {
+      currentModelInfo.supportsAutoMode !== true;
+    if (!this.isAvailable(availableModes, effectiveMode)) {
       this.options.logError(
         `permissions.defaultMode "${effectiveMode}" is not available in ` +
           `this session; falling back to "default".`,
       );
       effectiveMode = "default";
-      await this.trySyncMode(query, effectiveMode, "Failed to sync clamped permissionMode to SDK:");
+    } else if (autoUnsupported && builtInDefault) {
+      // Like Claude Code: a built-in Auto default the model can't serve starts
+      // in Manual, without a warning. Nobody chose Auto, so don't escalate to
+      // acceptEdits.
+      effectiveMode = "default";
+    } else if (autoUnsupported) {
+      this.options.logError(
+        `permissions.defaultMode "auto" is not available for model ` +
+          `"${currentModelId}"; falling back to "${AUTO_MODE_FALLBACK}".`,
+      );
+      autoModeFallbackWarningPending = true;
+      effectiveMode = AUTO_MODE_FALLBACK;
+    }
+    // The query runs in `startedIn`: another mode is set on it.
+    if (effectiveMode !== startedIn) {
+      effectiveMode = await this.trySyncMode(
+        query,
+        availableModes,
+        effectiveMode,
+        "Failed to sync permissionMode to SDK:",
+      );
     }
 
     return {
@@ -233,17 +326,27 @@ export class SessionModeManager<S extends SessionMode> {
 
     session.modes = {
       availableModes: session.modes.availableModes,
-      currentModeId: AUTO_MODE_FALLBACK,
+      currentModeId: await this.trySyncMode(
+        session.query,
+        session.modes.availableModes,
+        AUTO_MODE_FALLBACK,
+        `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
+      ),
     };
-    await this.trySyncMode(
-      session.query,
-      AUTO_MODE_FALLBACK,
-      `Failed to sync permissionMode to "${AUTO_MODE_FALLBACK}" after model switch invalidated "auto":`,
-    );
     return true;
   }
 
-  async selectMode(sessionId: string, modeId: string): Promise<PermissionMode> {
+  /**
+   * Sets the mode on the query, and returns the mode that is then in effect
+   * (see {@link setQueryMode}). `auto` on a model without Auto runs as its
+   * fallback, with the warning. With `deferWarning`, the warning waits for
+   * the next prompt (see {@link deferFallbackWarning}).
+   */
+  async selectMode(
+    sessionId: string,
+    modeId: string,
+    deferWarning = false,
+  ): Promise<PermissionMode> {
     const session = this.requireOpenSession(sessionId);
     const requestedMode = this.parseMode(modeId);
     if (!this.isAvailable(session.modes.availableModes, requestedMode)) {
@@ -253,9 +356,10 @@ export class SessionModeManager<S extends SessionMode> {
       );
     }
 
-    const effectiveMode = this.effectiveMode(session, requestedMode);
+    const askedMode = this.effectiveMode(session, requestedMode);
+    let modeInEffect;
     try {
-      await session.query.setPermissionMode(effectiveMode);
+      modeInEffect = await this.setQueryMode(session, askedMode);
     } catch (error) {
       if (error instanceof Error) {
         if (!error.message) error.message = "Invalid Mode";
@@ -265,10 +369,50 @@ export class SessionModeManager<S extends SessionMode> {
       throw new Error("Invalid Mode");
     }
 
-    if (effectiveMode !== requestedMode) {
-      await this.publishFallbackWarning(sessionId, session);
+    if (askedMode !== requestedMode) {
+      if (deferWarning) this.deferFallbackWarning(session);
+      else await this.publishFallbackWarning(sessionId, session);
     }
-    return effectiveMode;
+    return modeInEffect;
+  }
+
+  /**
+   * Sets `mode` on the session's query, and returns the mode that Claude Code
+   * names as in effect in its answer (SDK 0.3.332). That is not always the
+   * mode asked for, so the session records the answer.
+   *
+   * Returns `mode` where the answer names no mode, as from a Claude Code
+   * before 2.1.332, or names one that the session does not offer: the
+   * session's current mode is always one of its `availableModes`. Rejects
+   * where Claude Code refuses the mode, e.g. "Cannot set permission mode to
+   * auto: auto mode disabled by settings".
+   */
+  async setQueryMode(
+    session: Pick<SessionMode, "query" | "modes">,
+    mode: PermissionMode,
+  ): Promise<PermissionMode> {
+    return this.namedMode(
+      session.modes.availableModes,
+      mode,
+      await session.query.setPermissionMode(mode),
+    );
+  }
+
+  /** The mode of Claude Code's `answer` to a request for `asked` (see {@link setQueryMode}). */
+  private namedMode(
+    availableModes: SessionModeState["availableModes"],
+    asked: PermissionMode,
+    answer: Awaited<ReturnType<Query["setPermissionMode"]>>,
+  ): PermissionMode {
+    const named = answer?.mode;
+    if (named === undefined || named === asked) return asked;
+    if (!this.isAvailable(availableModes, named)) {
+      this.options.logError(
+        `Claude Code is in permission mode "${named}" after a request for "${asked}", and the session does not offer "${named}"; keeping "${asked}".`,
+      );
+      return asked;
+    }
+    return named;
   }
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -285,6 +429,37 @@ export class SessionModeManager<S extends SessionMode> {
       sessionId,
       update: { sessionUpdate: "current_mode_update", currentModeId: mode },
     });
+  }
+
+  /**
+   * Records the mode that Claude Code reports for `session`, and tells the
+   * client. Claude Code reports the mode in the `init` frame at the start of
+   * each turn, and in a `status` frame after a change. That covers a change
+   * of its own: a session that starts in `auto` while settings disable Auto
+   * mode is in `default` a moment later, with a `status` frame or, when the
+   * change came before the answer to the initialize request, without one.
+   *
+   * Changes nothing for the mode already recorded, which is what a frame
+   * names after a change that the adapter asked for, and for a mode that the
+   * session does not offer, which is logged (see {@link setQueryMode}).
+   *
+   * Nothing ties a frame to the request that caused it. After two quick
+   * changes by the client, the first one's frame can arrive when the second
+   * mode is already recorded: the session then shows the first mode until
+   * the second frame arrives.
+   */
+  async modeReported(sessionId: string, session: S, mode: PermissionMode): Promise<void> {
+    // A frame of a query that the session no longer runs on is not its mode.
+    if (this.options.getSession(sessionId) !== session) return;
+    if (session.modes.currentModeId === mode) return;
+    if (!this.isAvailable(session.modes.availableModes, mode)) {
+      this.options.logError(
+        `Claude Code reports permission mode "${mode}", which the session does not offer; keeping "${session.modes.currentModeId}".`,
+      );
+      return;
+    }
+    await this.publishCurrent(sessionId, mode);
+    await this.options.updateConfigOption(sessionId, MODE_CONFIG_ID, mode);
   }
 
   async publishFallbackWarning(sessionId: string, session: SessionMode): Promise<void> {
@@ -308,6 +483,16 @@ export class SessionModeManager<S extends SessionMode> {
       // the successful mode change into a failed request.
       this.options.logError(`Failed to publish Auto mode fallback warning: ${error}`);
     }
+  }
+
+  /**
+   * Leaves the Auto fallback's warning for the next prompt
+   * (`autoModeFallbackWarningPending`), as a session's start does. For a
+   * fallback during session setup: the client cannot place an update of a
+   * session before the setup response names it.
+   */
+  deferFallbackWarning(session: SessionMode): void {
+    if (!session.autoModeFallbackWarningShown) session.autoModeFallbackWarningPending = true;
   }
 
   async publishFallbackState(sessionId: string, session: SessionMode): Promise<void> {
@@ -350,59 +535,69 @@ export class SessionModeManager<S extends SessionMode> {
     }
   }
 
-  private buildAvailableModes(allowBypass: boolean): SessionModeState["availableModes"] {
-    // Only AIR gets the mode kind.
-    const air = this.options.airClient?.() ?? false;
-    const kind = (value: string) => {
-      const meta = airOnlyMeta(air, AIR_KIND_KEY, value);
-      return meta ? { _meta: meta } : {};
-    };
-    const modes: SessionModeState["availableModes"] = [
-      {
-        id: "default",
-        name: "Manual",
-        description: "Always ask before making changes",
-        ...kind("standard"),
-      },
-      {
-        id: "acceptEdits",
-        name: "Accept edits",
-        description: "Automatically accept all file edits",
-        ...kind("standard"),
-      },
-      {
-        id: "plan",
-        name: "Plan",
-        description: "Create a plan before making changes",
-        ...kind("plan"),
-      },
-      {
-        id: "auto",
-        name: "Auto",
-        description: "Claude handles permission decisions",
-        ...kind("auto_review"),
-      },
-    ];
-    if (allowBypass) {
-      modes.push({
-        id: "bypassPermissions",
-        name: "Bypass permissions",
-        description: "Accepts all permissions",
-        ...kind("full_access"),
-      });
-    }
-    return modes;
-  }
-
+  /**
+   * Sets `mode` on the query, and returns the mode then in effect (see
+   * {@link setQueryMode}). A failure is logged, and `mode` is returned.
+   */
   private async trySyncMode(
     query: Pick<Query, "setPermissionMode">,
+    availableModes: SessionModeState["availableModes"],
     mode: PermissionMode,
     errorMessage: string,
-  ): Promise<void> {
+  ): Promise<PermissionMode> {
     try {
-      await query.setPermissionMode(mode);
+      return this.namedMode(availableModes, mode, await query.setPermissionMode(mode));
     } catch (error) {
       this.options.logError(errorMessage, error);
+      return mode;
     }
   }
+}
+
+export function buildAvailableModes(
+  { allowBypass, allowAuto }: ModeAvailability,
+  air = false,
+): SessionModeState["availableModes"] {
+  // Only AIR gets the mode kind.
+  const kind = (value: string) => {
+    const meta = airOnlyMeta(air, AIR_KIND_KEY, value);
+    return meta ? { _meta: meta } : {};
+  };
+  const modes: SessionModeState["availableModes"] = [
+    {
+      id: "default",
+      name: "Manual",
+      description: "Always ask before making changes",
+      ...kind("standard"),
+    },
+    {
+      id: "acceptEdits",
+      name: "Accept edits",
+      description: "Automatically accept all file edits",
+      ...kind("standard"),
+    },
+    {
+      id: "plan",
+      name: "Plan",
+      description: "Create a plan before making changes",
+      ...kind("plan"),
+    },
+  ];
+  if (allowAuto) {
+    modes.push({
+      id: "auto",
+      name: "Auto",
+      description: "Claude handles permission decisions",
+      ...kind("auto_review"),
+    });
+  }
+  if (allowBypass) {
+    modes.push({
+      id: "bypassPermissions",
+      name: "Bypass permissions",
+      description: "Accepts all permissions",
+      ...kind("full_access"),
+    });
+  }
+  return modes;
 }

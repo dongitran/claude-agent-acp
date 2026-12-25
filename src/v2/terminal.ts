@@ -33,10 +33,17 @@ const TERMINAL_KEYS = [
   "terminal_exit",
 ] as const;
 
+interface RunningTerminal {
+  terminalId: string;
+  command?: string;
+  cancellable?: boolean;
+  endsInCR: boolean;
+}
+
 /** The terminal updates of the tool call reports of one v2 connection. */
 export class V2Terminals {
-  /** The terminal and the last reported command of each running command, by session and tool call. */
-  private readonly running = new Map<string, { terminalId: string; command?: string }>();
+  /** The display terminal of each running command, by session and tool call. */
+  private readonly running = new Map<string, RunningTerminal>();
 
   /**
    * The terminal updates that a tool call report carries in the extension's
@@ -53,7 +60,15 @@ export class V2Terminals {
   ): { terminal: v2.SessionUpdate[]; report: V1ToolCallReport | undefined } {
     const meta = (report._meta ?? {}) as TerminalMeta;
     const key = `${sessionId} ${report.toolCallId}`;
-    if (meta.terminal_info) this.running.set(key, { terminalId: meta.terminal_info.terminal_id });
+    // A replay of a command that still runs, such as one in the background,
+    // names its terminal again: the running entry keeps its command and
+    // `cancellable`.
+    if (
+      meta.terminal_info &&
+      this.running.get(key)?.terminalId !== meta.terminal_info.terminal_id
+    ) {
+      this.running.set(key, { terminalId: meta.terminal_info.terminal_id, endsInCR: false });
+    }
     const terminal: v2.SessionUpdate[] = [];
     const running = this.running.get(key);
     if (running) {
@@ -66,13 +81,15 @@ export class V2Terminals {
           sessionUpdate: "terminal_update",
           terminalId: running.terminalId,
           ...(newCommand ? { command } : {}),
-          ...(output ? { output: { data: base64(output.data) } } : {}),
+          ...(output ? { output: { data: terminalBytes(output.data, running, "snapshot") } } : {}),
           ...(exit
             ? {
                 exitStatus: {
                   ...(exit.exit_code != null ? { exitCode: exit.exit_code } : {}),
                   ...(exit.signal != null ? { signal: exit.signal } : {}),
                 },
+                // An exited terminal can no longer be cancelled.
+                ...(running.cancellable ? { capabilities: null } : {}),
               }
             : {}),
         });
@@ -81,12 +98,36 @@ export class V2Terminals {
         terminal.push({
           sessionUpdate: "terminal_output_chunk",
           terminalId: running.terminalId,
-          data: base64(delta.data),
+          data: terminalBytes(delta.data, running, "chunk"),
         });
       }
       if (exit) this.running.delete(key);
     }
     return { terminal, report: withoutTerminalKeys(report) };
+  }
+
+  /**
+   * The `terminal_update` that lets the client cancel the running terminal
+   * `terminalId` of the session `sessionId` with `terminal/cancel`, with its
+   * command, or undefined when the terminal is not running. `again` sends it
+   * also when the terminal advertises the capability already, as the current
+   * state of the terminal.
+   */
+  advertiseCancel(
+    sessionId: string,
+    terminalId: string,
+    again = false,
+  ): v2.SessionUpdate | undefined {
+    // The agent names a command's terminal after its tool call.
+    const running = this.running.get(`${sessionId} ${terminalId}`);
+    if (!running || (running.cancellable && !again)) return undefined;
+    running.cancellable = true;
+    return {
+      sessionUpdate: "terminal_update",
+      terminalId,
+      ...(running.command !== undefined ? { command: running.command } : {}),
+      capabilities: { cancel: {} },
+    };
   }
 
   /** Forgets the terminals of a session. */
@@ -124,7 +165,16 @@ function commandOf(rawInput: unknown): string | undefined {
   return typeof command === "string" && command.length > 0 ? command : undefined;
 }
 
-/** The output bytes, base64-encoded as a v2 terminal carries them. */
-function base64(text: string): string {
-  return Buffer.from(text, "utf8").toString("base64");
+/** Insert a carriage return before bare LF so the next line starts at column zero. */
+function terminalBytes(
+  text: string,
+  terminal: RunningTerminal,
+  kind: "snapshot" | "chunk",
+): string {
+  const followsCR = kind === "chunk" && terminal.endsInCR;
+  const normalized = text.replace(/(?<!\r)\n/g, (lf, offset) =>
+    offset === 0 && followsCR ? lf : "\r\n",
+  );
+  if (kind === "snapshot" || text.length > 0) terminal.endsInCR = text.endsWith("\r");
+  return Buffer.from(normalized, "utf8").toString("base64");
 }

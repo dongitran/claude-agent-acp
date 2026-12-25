@@ -7,7 +7,7 @@ import {
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
-import type { Logger } from "./acp-agent.js";
+import type { Logger } from "./logger.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -361,8 +361,9 @@ export interface SteerSpanInput {
   uuid: string;
   /** The steered message as the agent received it. Redacted and truncated here, as a turn's prompt is. */
   text: string;
-  /** How the SDK was told to deliver it: `later` while a permission or elicitation request is open. */
-  priority: "now" | "later";
+  /** How the SDK was told to deliver it (see `steeringPriority`): `next` by default, `later` while a permission or
+   *  elicitation request is open, `now` for a command that must not wait for the turn. */
+  priority: "now" | "next" | "later";
   nostrMeta?: NostrMetadata;
   /** When the steer arrived, in milliseconds since the epoch: where the span starts. */
   arrivedAt?: number;
@@ -611,6 +612,25 @@ export function getPackageVersion(): string {
 export interface TelemetryInitOptions {
   /** Takes the finished spans in place of the OTLP exporter. For tests, which read the spans back. */
   spanProcessors?: SpanProcessor[];
+}
+
+/**
+ * What a trace reads of a prompt or a steered message: `text`, what its span shows (the block that holds the Buzz
+ * event, else the first block's text, else every text block), and `allText`, every text block, where the ids are read.
+ */
+export function promptTraceText(prompt: ReadonlyArray<{ type: string; text?: string }>): {
+  text: string;
+  allText: string;
+} {
+  const textBlocks = prompt.flatMap((block) =>
+    block.type === "text" && typeof block.text === "string" ? [block.text] : [],
+  );
+  const allText = textBlocks.join("\n\n");
+  const firstText = prompt[0]?.type === "text" ? (prompt[0].text ?? "") : "";
+  return {
+    text: textBlocks.find((t) => t.includes("Event ID:")) ?? (firstText || allText),
+    allText,
+  };
 }
 
 /** The text of the system prompt a session was created with: the string itself, or what it appends to a preset. */

@@ -1,9 +1,12 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import {
+  closeSync,
+  fstatSync,
+  futimesSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   rmSync,
-  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -22,18 +25,20 @@ import {
   BetaBashCodeExecutionResultBlock,
   BetaBashCodeExecutionToolResultBlockParam,
 } from "@anthropic-ai/sdk/resources/beta.mjs";
-import { AcpClient, toAcpNotifications, ToolUseCache, Logger } from "../acp-agent.js";
+import { AcpClient } from "../acp-client.js";
+import { toAcpNotifications, ToolUseCache } from "../sdk-to-acp.js";
+import { Logger } from "../logger.js";
 import {
-  toolUpdateFromToolResult,
   createPostToolUseHook,
   createTaskHook,
   clearHookCallbacks,
   registerHookCallback,
-  toolInfoFromToolUse,
   planEntries,
   applyTaskCreate,
   applyTaskList,
   applyTaskUpdate,
+  childTaskState,
+  clearTaskState,
   parseTaskCreateOutput,
   parseTaskListOutput,
   taskStateToPlanEntries,
@@ -41,6 +46,7 @@ import {
 } from "../tools.js";
 import { ClientCapabilities as ToolCallCapabilities } from "../tool-calls/client-capabilities.js";
 import { AcpToolCallRenderer } from "../tool-calls/renderer.js";
+import { toolInfoFromToolUse, toolUpdateFromToolResult } from "./tool-render.js";
 
 /** An AIR client: it gets the ACP tool call contract (`docs/air-extensions.md`). */
 const AIR_CLIENT: ClientCapabilities = {
@@ -807,6 +813,21 @@ describe("Bash terminal output", () => {
         ],
       });
       expect(update._meta).toBeUndefined();
+    });
+
+    it("should lengthen the console fence when the output contains a fence", () => {
+      const toolResult = makeBashResult("```tasks\nnot done\n```\nafter the block\n", "", 0);
+      const update = toolUpdateFromToolResult(toolResult, bashToolUse, false);
+
+      expect(update.content).toEqual([
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: "````console\n```tasks\nnot done\n```\nafter the block\n````",
+          },
+        },
+      ]);
     });
 
     it("should return no content with _meta when supportsTerminalOutput is true", () => {
@@ -2497,6 +2518,25 @@ describe("toolInfoFromToolUse - Write input aliases", () => {
   });
 });
 
+// The input is what the model wrote. Claude Code rejects a field of the wrong
+// type when it runs the tool, after the adapter reported the tool use.
+describe("toolInfoFromToolUse - an input field of the wrong type", () => {
+  it.each([
+    ["Read", { file_path: 12345 }, "Read File", toolInfoFromToolUse],
+    ["Edit", { file_path: 12345, old_string: "a", new_string: "b" }, "Edit", toolInfoFromToolUse],
+    // Only an AIR client gets the notebook's path.
+    ["NotebookEdit", { notebook_path: 12345, new_source: "x" }, "Edit notebook", airToolInfo],
+    ["Glob", { path: 12345, pattern: "*.ts" }, "Find `*.ts`", toolInfoFromToolUse],
+    ["Bash", { command: 12345 }, "Terminal", toolInfoFromToolUse],
+  ])("reports %s %j as %j, without a location or a diff", (name, input, title, toolInfo) => {
+    const info = toolInfo({ name, id: "toolu_wrong_type", input }, false, "/repo");
+
+    expect(info.title).toBe(title);
+    expect(info.locations ?? []).toEqual([]);
+    expect(info.content).not.toContainEqual(expect.objectContaining({ type: "diff" }));
+  });
+});
+
 describe("toolInfoFromToolUse - undefined input regression", () => {
   it("Read with undefined input should not throw", () => {
     const toolUse = { name: "Read", id: "toolu_read_undef", input: undefined };
@@ -2603,6 +2643,74 @@ describe("toolInfoFromToolUse - ReportFindings", () => {
   });
 });
 
+describe("toolUpdateFromToolResult - ReportFindings", () => {
+  it("keeps the findings list instead of the acknowledgement text", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_result",
+      input: {
+        findings: [
+          {
+            file: "src/foo.ts",
+            line: 42,
+            summary: "Off-by-one in loop bound",
+            failure_scenario: "Empty array → index out of bounds crash",
+          },
+          {
+            file: "src/bar.ts",
+            summary: "Unhandled promise rejection",
+            failure_scenario: "Network failure → unhandled rejection",
+          },
+        ],
+      },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_result",
+      content: "2 findings reported.",
+    };
+
+    const update = toolUpdateFromToolResult(toolResult, toolUse, false);
+
+    expect(update.content).toEqual([
+      {
+        type: "content",
+        content: { type: "text", text: "**src/foo.ts:42** — Off-by-one in loop bound" },
+      },
+      {
+        type: "content",
+        content: { type: "text", text: "**src/bar.ts** — Unhandled promise rejection" },
+      },
+    ]);
+  });
+
+  it("carries no content when there are no findings to keep", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_empty",
+      input: { findings: [] },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_empty",
+      content: "0 findings reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
+  });
+
+  it("does not throw when the input is undefined", () => {
+    const toolUse = { name: "ReportFindings", id: "toolu_findings_undef_result", input: undefined };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_undef_result",
+      content: "0 findings reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
+  });
+});
+
 describe("planEntries - undefined input regression", () => {
   it("should return empty array when input is undefined", () => {
     expect(planEntries(undefined)).toEqual([]);
@@ -2684,6 +2792,102 @@ describe("toAcpNotifications - TodoWrite with undefined input regression", () =>
     const planUpdates = notifications.filter((n) => (n.update as any).sessionUpdate === "plan");
     expect(planUpdates).toHaveLength(1);
   });
+
+  it.each([
+    {
+      todos: [{ content: "Do X", status: "pending", activeForm: "Doing X" }],
+      expected: {
+        sessionUpdate: "plan_update",
+        plan: {
+          type: "items",
+          planId: "plan",
+          entries: [{ content: "Do X", status: "pending", priority: "medium" }],
+        },
+      },
+    },
+    { todos: [], expected: { sessionUpdate: "plan_removed", planId: "plan" } },
+  ])(
+    "sends $todos.length todos as a plan operation to a client with plan operations",
+    ({ todos, expected }) => {
+      const notifications = toAcpNotifications(
+        [{ type: "tool_use" as const, id: "toolu_todo", name: "TodoWrite", input: { todos } }],
+        "assistant",
+        "test-session",
+        {},
+        mockClient,
+        mockLogger,
+        { clientCapabilities: { plan: {} } },
+      );
+
+      expect(notifications.map(({ update }) => update)).toEqual([expected]);
+    },
+  );
+
+  const subagentTodos = [{ content: "Do Y", status: "pending", activeForm: "Doing Y" }];
+  const subagentEntries = [{ content: "Do Y", status: "pending", priority: "medium" }];
+  const subagentMeta = { claudeCode: { parentToolUseId: "toolu_agent" } };
+
+  it.each([
+    {
+      client: "a client with plan operations",
+      clientCapabilities: { plan: {} },
+      todos: subagentTodos,
+      shownBefore: [],
+      expected: {
+        sessionUpdate: "plan_update",
+        plan: { type: "items", planId: "plan:toolu_agent", entries: subagentEntries },
+        _meta: subagentMeta,
+      },
+      shownAfter: ["plan:toolu_agent"],
+    },
+    {
+      client: "a client with plan operations",
+      clientCapabilities: { plan: {} },
+      todos: [],
+      shownBefore: ["plan:toolu_agent", "plan:toolu_other"],
+      expected: { sessionUpdate: "plan_removed", planId: "plan:toolu_agent", _meta: subagentMeta },
+      shownAfter: ["plan:toolu_other"],
+    },
+    {
+      // The update goes to the subagent's own session, which holds no other checklist.
+      client: "a client with native subagent sessions",
+      clientCapabilities: { plan: {}, subagents: {} },
+      todos: subagentTodos,
+      shownBefore: [],
+      expected: {
+        sessionUpdate: "plan_update",
+        plan: { type: "items", planId: "plan", entries: subagentEntries },
+        _meta: subagentMeta,
+      },
+      shownAfter: [],
+    },
+    {
+      // The client holds one plan per session.
+      client: "a client without plan operations",
+      clientCapabilities: {},
+      todos: subagentTodos,
+      shownBefore: [],
+      expected: { sessionUpdate: "plan", entries: subagentEntries, _meta: subagentMeta },
+      shownAfter: [],
+    },
+  ])(
+    "sends $todos.length todos of a subagent to $client",
+    ({ clientCapabilities, todos, shownBefore, expected, shownAfter }) => {
+      const shown = new Set(shownBefore);
+      const notifications = toAcpNotifications(
+        [{ type: "tool_use" as const, id: "toolu_todo", name: "TodoWrite", input: { todos } }],
+        "assistant",
+        "test-session",
+        {},
+        mockClient,
+        mockLogger,
+        { clientCapabilities, parentToolUseId: "toolu_agent", subagentChecklists: shown },
+      );
+
+      expect(notifications.map(({ update }) => update)).toEqual([expected]);
+      expect([...shown]).toEqual(shownAfter);
+    },
+  );
 });
 
 describe("parseTaskCreateOutput", () => {
@@ -2735,6 +2939,19 @@ describe("applyTaskCreate / applyTaskUpdate", () => {
       subject: "Write tests",
       status: "pending",
       activeForm: "Writing tests",
+      description: "Cover Task* flow",
+    });
+  });
+
+  it("takes the subject and description from the output, which holds the task as saved", () => {
+    const state: TaskState = new Map();
+    applyTaskCreate(
+      state,
+      { subject: "Write tsets", description: "Cover Task*", activeForm: "Writing tests" },
+      { task: { id: "1", subject: "Write tests", description: "Cover Task* flow" } },
+    );
+    expect(state.get("1")).toMatchObject({
+      subject: "Write tests",
       description: "Cover Task* flow",
     });
   });
@@ -2833,6 +3050,32 @@ describe("applyTaskCreate / applyTaskUpdate", () => {
     ]);
   });
 
+  it("gives a child's list only its own tasks from TaskList, and the root's those of no child", () => {
+    const root: TaskState = new Map([["1", { subject: "Delegate", status: "pending" }]]);
+    const child = childTaskState(root);
+    child.set("2", { subject: "List files", status: "pending" });
+    // Claude Code's one list for all the agents of the session.
+    const output = parseTaskListOutput(
+      "#1 [in_progress] Delegate\n#2 [completed] List files\n#3 [pending] Restored",
+    )!;
+
+    applyTaskList(root, output);
+    applyTaskList(child, output);
+
+    expect(taskStateToPlanEntries(root).map((entry) => entry.content)).toEqual([
+      "Delegate",
+      "Restored",
+    ]);
+    expect(taskStateToPlanEntries(child)).toEqual([
+      { content: "List files", status: "completed", priority: "medium" },
+    ]);
+
+    // A new conversation numbers its tasks from 1 again.
+    clearTaskState(root);
+    applyTaskList(root, parseTaskListOutput("#2 [pending] Next")!);
+    expect([...root.keys()]).toEqual(["2"]);
+  });
+
   it("finds a TaskList snapshot after an unrelated JSON block", () => {
     expect(
       parseTaskListOutput([
@@ -2909,6 +3152,59 @@ describe("toAcpNotifications - Task* tools", () => {
     expect(notifications).toHaveLength(0);
     expect(taskState.size).toBe(0);
   });
+
+  // Claude Code shares one task list between the agents of a session, so a
+  // subagent's Task* call shows the same checklist as the main conversation's.
+  it.each([
+    { caller: "the main conversation", parentToolUseId: undefined, meta: {} },
+    {
+      caller: "a subagent",
+      parentToolUseId: "toolu_agent",
+      meta: { _meta: { claudeCode: { parentToolUseId: "toolu_agent" } } },
+    },
+  ])(
+    "sends the task snapshot of $caller as the checklist plan operation to a client with plan operations",
+    ({ parentToolUseId, meta }) => {
+      const toolUseCache: ToolUseCache = {
+        "1": { type: "tool_use", id: "1", name: "TaskCreate", input: { subject: "First" } },
+      };
+      const subagentChecklists = new Set<string>();
+      const created = toAcpNotifications(
+        [
+          {
+            type: "tool_result",
+            tool_use_id: "1",
+            content: JSON.stringify({ task: { id: "1", subject: "First" } }),
+            is_error: false,
+          },
+        ] as any,
+        "user",
+        "test-session",
+        toolUseCache,
+        mockClient,
+        mockLogger,
+        {
+          taskState: new Map(),
+          clientCapabilities: { plan: {} },
+          parentToolUseId,
+          subagentChecklists,
+        },
+      );
+
+      expect(created.map(({ update }) => update)).toEqual([
+        {
+          sessionUpdate: "plan_update",
+          plan: {
+            type: "items",
+            planId: "plan",
+            entries: [{ content: "First", status: "pending", priority: "medium" }],
+          },
+          ...meta,
+        },
+      ]);
+      expect(subagentChecklists.size).toBe(0);
+    },
+  );
 
   it("emits a plan snapshot after a TaskCreate tool_result and accumulates state", () => {
     const toolUseCache: ToolUseCache = {};
@@ -3495,6 +3791,54 @@ describe("Agent/Task tool_result rendering from tool_use_result", () => {
 
     expect(update.content).toEqual([
       { type: "content", content: { type: "text", text: PARTIAL_LABEL } },
+    ]);
+  });
+
+  const TOOLS_USED = "<tools-used-before-summary>Bash, Read</tools-used-before-summary>";
+
+  it.each([
+    [
+      "drops the tools-used line above the frame",
+      `  ${TOOLS_USED}\n  \n${HANDBACK_HEADER}\n  The report.${TRAILER}`,
+      "The report.",
+    ],
+    [
+      "drops the tools-used line below the maxTurns note",
+      `  ${PARTIAL_NOTE}\n  \n  ${TOOLS_USED}\n  \n${HANDBACK_HEADER}\n  The report.${TRAILER}`,
+      `${PARTIAL_LABEL}\n\nThe report.`,
+    ],
+    [
+      // CLI 2.1.327 has the two notes in this order.
+      "drops the tools-used line above a maxTurns note without a report",
+      `  ${TOOLS_USED}\n  \n  ${PARTIAL_NOTE}\n  ${TRAILER}`,
+      PARTIAL_LABEL,
+    ],
+    [
+      "keeps a tools-used line that the report quotes",
+      `${HANDBACK_HEADER}\n  ${TOOLS_USED}\n  \n  The report.${TRAILER}`,
+      `${TOOLS_USED}\n\nThe report.`,
+    ],
+  ])("%s", (_, content, text) => {
+    const result = { type: "tool_result" as const, tool_use_id: "toolu_agent", content };
+
+    expect(toolUpdateFromToolResult(result, agentToolUse, false).content).toEqual([
+      { type: "content", content: { type: "text", text } },
+    ]);
+  });
+
+  it("drops the tools-used block that CLI 2.1.327 puts first in the structured lane", () => {
+    const update = toolUpdateFromToolResult(rawResult, agentToolUse, false, {
+      ...structured,
+      content: [
+        { type: "text", text: `${TOOLS_USED}\n` },
+        { type: "text", text: `${PARTIAL_NOTE}\n` },
+        { type: "text", text: "The partial report." },
+      ],
+    });
+
+    expect(update.content).toEqual([
+      { type: "content", content: { type: "text", text: PARTIAL_LABEL } },
+      { type: "content", content: { type: "text", text: "The partial report." } },
     ]);
   });
 
@@ -4671,6 +5015,17 @@ describe("Skill tool rendering", () => {
       expect(skillMeta("reviewer:audit", root).path).toBe(file);
     });
 
+    it("does not resolve a scoped name to an unscoped skill with the same trailing name", () => {
+      const file = writeSkill(".claude/skills/foo");
+      expect(skillMeta("plugin:foo", root).path).toBeUndefined();
+      expect(skillMeta("foo", root).path).toBe(file);
+    });
+
+    it("does not resolve a scoped name to an unscoped skill declaring the trailing name", () => {
+      writeSkill(".agents/skills/other", "foo");
+      expect(skillMeta("plugin:foo", root).path).toBeUndefined();
+    });
+
     it("omits the path when no known layout holds the skill", () => {
       const meta = skillMeta("nonexistent", root);
       expect(meta).toEqual({ name: "nonexistent" });
@@ -4738,16 +5093,21 @@ describe("Skill tool rendering", () => {
 
     it("picks up a rewrite that restored the modification time of the file", () => {
       const file = writeSkill(".claude/skills/commits", "commits");
-      const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
-      utimesSync(file, stamp, stamp);
-      const before = statSync(file).mtimeMs;
-      expect(skillMeta("renamed", root).path).toBeUndefined();
-      // The rename keeps the length of the file, so only the inode change time tells the two apart.
-      writeFileSync(file, "---\nname: renamed\n---\n# skill\n");
-      // `git checkout`, `cp -p`, and a filesystem of one-second time resolution all leave the same trace.
-      utimesSync(file, stamp, stamp);
-      expect(statSync(file).mtimeMs).toBe(before);
-      expect(skillMeta("renamed", root).path).toBe(file);
+      const fd = openSync(file, "r+");
+      try {
+        const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
+        futimesSync(fd, stamp, stamp);
+        const { mtimeMs, size } = fstatSync(fd);
+        expect(skillMeta("renamed", root).path).toBeUndefined();
+
+        // With the same size and mtime, only ctime can invalidate the cached name.
+        writeFileSync(fd, "---\nname: renamed\n---\n# skill\n");
+        futimesSync(fd, stamp, stamp);
+        expect(fstatSync(fd)).toMatchObject({ mtimeMs, size });
+        expect(skillMeta("renamed", root).path).toBe(file);
+      } finally {
+        closeSync(fd);
+      }
     });
 
     it("resolves a user-level skill by its declared name", () => {
@@ -4797,6 +5157,25 @@ describe("Skill tool rendering", () => {
       const added = writeSkill(".claude/skills/later", "second");
       expect(resolveSkillPath("second", root, scans)).toBeUndefined();
       expect(resolveSkillPath("second", root)).toBe(added);
+    });
+
+    // The marketplaces listing is loop-invariant for one pass, so it is
+    // listed once for the whole pass rather than once per scoped command.
+    it("lists the marketplaces once for the whole resolution pass", () => {
+      const scans: SkillScanCache = new Map();
+      writeSkill(".claude/plugins/marketplaces/official/plugins/reviewer/skills/auditor", "audit");
+      expect(resolveSkillPath("reviewer:audit", root, scans)).toBe(
+        path.join(
+          root,
+          ".claude/plugins/marketplaces/official/plugins/reviewer/skills/auditor/SKILL.md",
+        ),
+      );
+      const added = writeSkill(
+        ".claude/plugins/marketplaces/other/plugins/helper/skills/fixer",
+        "fix",
+      );
+      expect(resolveSkillPath("helper:fix", root, scans)).toBeUndefined();
+      expect(resolveSkillPath("helper:fix", root)).toBe(added);
     });
 
     describe("frontmatter", () => {
