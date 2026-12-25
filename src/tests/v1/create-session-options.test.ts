@@ -592,6 +592,23 @@ describe("createSession options merging", () => {
     expect(capturedOptions!.disallowedTools).toContain("AskUserQuestion");
   });
 
+  // The client's JSON, which reaches Claude Code as it is.
+  it.each([
+    { of: "`headers: null`", headers: null },
+    { of: "a header value that is a number", headers: { "X-N": 1 } },
+    { of: "a header value that is null", headers: { "X-N": null } },
+  ])("creates a session whose options give an MCP server $of", async ({ headers }) => {
+    const extra = { type: "http", url: "http://127.0.0.1:1/mcp", headers };
+
+    await agent.newSession({
+      cwd: process.cwd(),
+      mcpServers: [],
+      _meta: { claudeCode: { options: { mcpServers: { extra } } } },
+    });
+
+    expect(capturedOptions!.mcpServers).toEqual({ extra });
+  });
+
   it("works when user provides no disallowedTools", async () => {
     await agent.newSession({
       cwd: process.cwd(),

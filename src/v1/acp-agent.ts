@@ -62,6 +62,7 @@ import {
 import type { StopReason, TurnEvents, TurnOutcome } from "./turn-events.js";
 import {
   initTelemetry,
+  mcpSecrets,
   parseNostrContext,
   parseSteeredMessage,
   promptTraceText,
@@ -943,6 +944,8 @@ export type Session = {
   input: Pushable<SDKUserMessage>;
   /** The system prompt the session was created with (or what it appends to the preset), as a trace shows it. */
   telemetrySystemPrompt?: string;
+  /** What no trace of the session may hold of its MCP servers (see `mcpSecrets`). */
+  telemetrySecrets?: ReadonlySet<string>;
   /** Set by a cancel. While it is set, the consumer treats what arrives as the
    *  work the cancel stopped: it drops main-thread `assistant` and `user`
    *  messages (streamed text still goes out), skips results, and starts no
@@ -2988,7 +2991,7 @@ export class ClaudeAcpAgent {
         text,
         session.models?.currentModelId,
         parseNostrContext(allText),
-        { systemPrompt: session.telemetrySystemPrompt },
+        { systemPrompt: session.telemetrySystemPrompt, secrets: session.telemetrySecrets },
       );
     }
 
@@ -11753,6 +11756,7 @@ export class ClaudeAcpAgent {
         query: q,
         input: input,
         telemetrySystemPrompt: systemPromptText(systemPrompt),
+        telemetrySecrets: mcpSecrets(options.mcpServers),
         cancelled: false,
         resumedFromHistory: creationOpts.resume !== undefined,
         cwd: params.cwd,

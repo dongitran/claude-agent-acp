@@ -39,6 +39,8 @@ const SECRET_ENV_NAME =
   /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|NSEC|CREDENTIAL|_KEY_B64|AUTH_TAG)/i;
 /** A value shorter than this is not taken from a variable named like a secret: "true", a port, a short id. */
 const MIN_NAMED_SECRET_CHARS = 12;
+/** A value of an MCP server's config that is shorter than this stays: "1", "true". */
+const MIN_MCP_SECRET_CHARS = 8;
 
 let cachedProcessSecrets: string[] | null = null;
 
@@ -85,15 +87,47 @@ function getProcessSecrets(): string[] {
   return cachedProcessSecrets;
 }
 
-export function redactSecrets(input: unknown): string {
+/**
+ * What no span may hold of a session's MCP servers: of each one that is reached at a URL, the URL, its origin and host,
+ * the values of its query and its header values, with and without the `Bearer` of a credential. Claude Code (2.1.355)
+ * quotes the origin when a server answers 404 ("MCP endpoint not found at http://127.0.0.1:41000"), and a server can
+ * quote its token in an error of its own.
+ *
+ * The servers of `_meta.claudeCode.options.mcpServers` are the client's JSON, and a session starts with other types in
+ * it than declared. This skips what it cannot read and never throws.
+ */
+export function mcpSecrets(servers?: Record<string, unknown> | null): Set<string> {
+  const values: string[] = [];
+  for (const server of Object.values(servers ?? {})) {
+    const { url, headers } = (server ?? {}) as { url?: unknown; headers?: unknown };
+    if (typeof url !== "string") continue;
+    values.push(url);
+    if (URL.canParse(url)) {
+      const { href, origin, host, port, searchParams } = new URL(url);
+      values.push(href, origin, ...searchParams.values());
+      // Without a port the host is a public name, such as `api.example.com`.
+      if (port) values.push(host);
+    }
+    for (const value of Object.values(headers ?? {})) {
+      if (typeof value !== "string") continue;
+      // The server gets it without the white space around it.
+      const sent = value.trim();
+      values.push(value, sent, sent.replace(/^(Bearer|Basic|token)\s+/i, ""));
+    }
+  }
+  return new Set(values.filter((value) => value.length >= MIN_MCP_SECRET_CHARS));
+}
+
+/** `secrets`: more values to hide than the process's own, such as a session's `mcpSecrets`. */
+export function redactSecrets(input: unknown, secrets: Iterable<string> = []): string {
   if (input === null || input === undefined) {
     return "";
   }
   let text = typeof input === "string" ? input : JSON.stringify(input);
 
-  // 1. Exact match against known process secrets (and base64 encodings)
-  const processSecrets = getProcessSecrets();
-  for (const secret of processSecrets) {
+  // 1. Exact match against the caller's secrets and the process's (and base64 encodings), longest first
+  const known = [...secrets, ...getProcessSecrets()].sort((a, b) => b.length - a.length);
+  for (const secret of known) {
     if (text.includes(secret)) {
       text = text.split(secret).join("[REDACTED]");
     }
@@ -399,6 +433,11 @@ export interface SdkStreamMessage {
 export interface TurnSpanOptions {
   /** The session's system prompt (or what it appends to the preset): the first model call of the turn shows it. */
   systemPrompt?: string;
+  /**
+   * Values that no span of the turn may hold, such as the session's `mcpSecrets`. Read at each use, so what the session
+   * adds during the turn is hidden from then on.
+   */
+  secrets?: ReadonlySet<string>;
 }
 
 /** Most model calls one turn records as `llm` spans; a runaway loop cannot flood the trace. */
@@ -461,8 +500,11 @@ function safeJson(value: unknown): string {
 }
 
 /** A value as a trace may hold it: secrets redacted, then cut. */
-function clean(value: unknown, maxLen = MESSAGE_CHARS): string {
-  return truncatePayload(redactSecrets(truncatePayload(safeJson(value), maxLen * 4)), maxLen);
+function clean(value: unknown, maxLen = MESSAGE_CHARS, secrets?: Iterable<string>): string {
+  return truncatePayload(
+    redactSecrets(truncatePayload(safeJson(value), maxLen * 4), secrets),
+    maxLen,
+  );
 }
 
 /** The text of a tool result: its text blocks in order; an image or another block by its type only. */
@@ -730,9 +772,13 @@ export function initTelemetry(
         nostrMeta?: NostrMetadata,
         turnOptions?: TurnSpanOptions,
       ): TurnSpanHandle {
+        // Every value that a span of this turn holds goes through one of these two, which hide the turn's secrets too.
+        const secrets = turnOptions?.secrets;
+        const redact = (input: unknown) => redactSecrets(input, secrets);
+        const cleaned = (value: unknown, maxLen?: number) => clean(value, maxLen, secrets);
         // CPU Optimization: truncate to 32k before running regex redaction
         const preTruncated = truncatePayload(promptText, 32768);
-        const sanitizedPrompt = truncatePayload(redactSecrets(preTruncated), 8192);
+        const sanitizedPrompt = truncatePayload(redact(preTruncated), 8192);
         const resolvedSessionId = nostrMeta?.threadRootId || sessionId;
         const effectiveModel = modelName || process.env.ANTHROPIC_MODEL || "sonnet";
         const metadata = Object.fromEntries(
@@ -794,7 +840,7 @@ export function initTelemetry(
 
         const systemPrompt = turnOptions?.systemPrompt;
         pendingInputs.set("", [
-          ...(systemPrompt ? [{ role: "system" as const, content: clean(systemPrompt) }] : []),
+          ...(systemPrompt ? [{ role: "system" as const, content: cleaned(systemPrompt) }] : []),
           { role: "user", content: sanitizedPrompt },
         ]);
         lastInputAt.set("", Date.now());
@@ -887,15 +933,15 @@ export function initTelemetry(
             const prefix = "llm.output_messages.0.message";
             const attributes: Record<string, string | number> = { [`${prefix}.role`]: "assistant" };
             const text = call.text.join("");
-            if (captureMessages && text) attributes[`${prefix}.content`] = clean(text);
+            if (captureMessages && text) attributes[`${prefix}.content`] = cleaned(text);
             [...call.toolCalls.entries()].forEach(([id, tool], i) => {
               const at = `${prefix}.tool_calls.${i}.tool_call`;
               attributes[`${at}.id`] = id;
               attributes[`${at}.function.name`] = tool.name;
-              if (captureMessages) attributes[`${at}.function.arguments`] = clean(tool.args);
+              if (captureMessages) attributes[`${at}.function.arguments`] = cleaned(tool.args);
             });
             if (captureMessages && call.thinking.length > 0) {
-              attributes["claude.thinking"] = clean(call.thinking.join("\n\n"));
+              attributes["claude.thinking"] = cleaned(call.thinking.join("\n\n"));
             }
             if (captureMessages) {
               const rendered = [
@@ -905,7 +951,7 @@ export function initTelemetry(
                 ),
               ].join("\n\n");
               if (rendered) {
-                attributes["output.value"] = clean(rendered, RENDERED_CHARS);
+                attributes["output.value"] = cleaned(rendered, RENDERED_CHARS);
                 attributes["output.mime_type"] = "text/plain";
               }
             }
@@ -929,10 +975,10 @@ export function initTelemetry(
             if (call.stopReason) attributes["claude.stop_reason"] = call.stopReason;
             span.setAttributes(attributes);
             if (call.error) {
-              span.setAttribute("error.message", truncatePayload(redactSecrets(call.error), 1024));
+              span.setAttribute("error.message", truncatePayload(redact(call.error), 1024));
               span.setStatus({
                 code: SpanStatusCode.ERROR,
-                message: truncatePayload(redactSecrets(call.error), 256),
+                message: truncatePayload(redact(call.error), 256),
               });
             } else {
               span.setStatus({ code: SpanStatusCode.OK });
@@ -1021,7 +1067,7 @@ export function initTelemetry(
           closeCall(thread);
           const content = message.message?.content;
           if (typeof content === "string") {
-            feed(thread, { role: "user", content: clean(content) });
+            feed(thread, { role: "user", content: cleaned(content) });
           } else if (Array.isArray(content)) {
             for (const block of content as Array<Record<string, unknown>>) {
               if (!block || typeof block !== "object") continue;
@@ -1035,11 +1081,11 @@ export function initTelemetry(
                   toolName,
                   isError,
                   content: recorded
-                    ? clean(renderToolResult(block.content), TOOL_RESULT_IN_INPUT_CHARS)
+                    ? cleaned(renderToolResult(block.content), TOOL_RESULT_IN_INPUT_CHARS)
                     : `[output not recorded: ${computeOutputBytes(block.content)} bytes]`,
                 });
               } else if (block.type === "text" && typeof block.text === "string") {
-                feed(thread, { role: "user", content: clean(block.text) });
+                feed(thread, { role: "user", content: cleaned(block.text) });
               } else if (typeof block.type === "string") {
                 feed(thread, { role: "user", content: `[${block.type}]` });
               }
@@ -1063,7 +1109,7 @@ export function initTelemetry(
               typeof toolParams === "string" ? toolParams : JSON.stringify(toolParams),
               32768,
             );
-            const sanitizedParams = truncatePayload(redactSecrets(preTruncParams), 8192);
+            const sanitizedParams = truncatePayload(redact(preTruncParams), 8192);
             toolNames.set(toolCallId, toolName);
 
             const toolSpan = tracer.startSpan(
@@ -1092,7 +1138,7 @@ export function initTelemetry(
                   ? (toolParams as { prompt?: unknown }).prompt
                   : undefined;
               pendingInputs.set(toolCallId, [
-                { role: "user", content: clean(typeof task === "string" ? task : toolParams) },
+                { role: "user", content: cleaned(typeof task === "string" ? task : toolParams) },
               ]);
               lastInputAt.set(toolCallId, Date.now());
             }
@@ -1134,7 +1180,7 @@ export function initTelemetry(
             }
 
             if (capturesOutput(active.toolName) && output !== undefined) {
-              toolSpan.setAttribute("output.value", clean(renderToolResult(output)));
+              toolSpan.setAttribute("output.value", cleaned(renderToolResult(output)));
               toolSpan.setAttribute("output.mime_type", "text/plain");
             }
 
@@ -1142,7 +1188,7 @@ export function initTelemetry(
             if (isError) {
               // What went wrong is short and says why: kept whatever the tool's output policy
               const reason = renderToolResult(output);
-              if (reason) toolSpan.setAttribute("error.message", clean(reason, 1024));
+              if (reason) toolSpan.setAttribute("error.message", cleaned(reason, 1024));
               toolSpan.setStatus({
                 code: SpanStatusCode.ERROR,
                 message: "tool_execution_failed",
@@ -1168,7 +1214,7 @@ export function initTelemetry(
               }
               // The same redaction and cut as the turn's own prompt (see startTurnSpan above)
               const preTruncated = truncatePayload(steer.text, 32768);
-              const sanitizedText = truncatePayload(redactSecrets(preTruncated), 8192);
+              const sanitizedText = truncatePayload(redact(preTruncated), 8192);
               const meta = steer.nostrMeta;
               const steerSpan = tracer.startSpan(
                 "steer",
@@ -1315,7 +1361,7 @@ export function initTelemetry(
             const outputValue = status === "OK" ? outputOrError : undefined;
             if (outputValue) {
               const preTruncOut = truncatePayload(outputValue, 32768);
-              const sanitizedOut = truncatePayload(redactSecrets(preTruncOut), 8192);
+              const sanitizedOut = truncatePayload(redact(preTruncOut), 8192);
               rootSpan.setAttribute("output.value", sanitizedOut);
               rootSpan.setAttribute("output.mime_type", "text/plain");
             }
@@ -1325,7 +1371,7 @@ export function initTelemetry(
               rootSpan.setAttribute("claude.stop_reason", "cancelled");
             } else if (status === "ERROR") {
               // An error's text can quote what failed (a command, a URL): redacted like every other value
-              const errDesc = redactSecrets(
+              const errDesc = redact(
                 errorMessage ||
                   failureKind ||
                   (status === "ERROR" ? outputOrError : undefined) ||

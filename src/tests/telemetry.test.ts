@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   initTelemetry,
+  mcpSecrets,
   parseNostrContext,
   redactSecrets,
   truncatePayload,
@@ -86,6 +87,93 @@ describe("Telemetry Unit Test Suite", () => {
     it("preserves short payloads without truncation", () => {
       const short = "Hello world";
       expect(truncatePayload(short, 100)).toBe("Hello world");
+    });
+  });
+
+  describe("MCP server secrets", () => {
+    it("lists the address, header values and credentials of the servers reached at a URL", () => {
+      const secrets = mcpSecrets({
+        buzz: {
+          type: "http",
+          url: "http://127.0.0.1:41000/mcp?key=query-key-0123",
+          headers: {
+            Authorization: "Bearer bearer-token-0123",
+            "X-Tag": "tag-value-0123",
+            "X-Debug": "1",
+          },
+        },
+        remote: { type: "sse", url: "https://api.example.com/sse" },
+        local: { type: "stdio", command: "tool", env: { KEY: "stdio-env-value" } },
+      });
+
+      expect(secrets).toEqual(
+        new Set([
+          "http://127.0.0.1:41000/mcp?key=query-key-0123",
+          "http://127.0.0.1:41000",
+          "127.0.0.1:41000",
+          "query-key-0123",
+          "Bearer bearer-token-0123",
+          "bearer-token-0123",
+          "tag-value-0123",
+          "https://api.example.com/sse",
+          "https://api.example.com",
+        ]),
+      );
+    });
+
+    it("skips what has another type than a server's config declares", () => {
+      const secrets = mcpSecrets({
+        none: null,
+        numbered: { type: "http", url: 41000 },
+        bare: { type: "http", url: "http://127.0.0.1:41000/mcp", headers: null },
+        odd: {
+          type: "http",
+          url: "http://127.0.0.1:42000/mcp",
+          headers: { "X-Number": 1, "X-Null": null, "X-Tag": "tag-value-0123" },
+        },
+      });
+
+      expect(secrets).toEqual(
+        new Set([
+          "http://127.0.0.1:41000/mcp",
+          "http://127.0.0.1:41000",
+          "127.0.0.1:41000",
+          "http://127.0.0.1:42000/mcp",
+          "http://127.0.0.1:42000",
+          "127.0.0.1:42000",
+          "tag-value-0123",
+        ]),
+      );
+      expect(mcpSecrets(null)).toEqual(new Set());
+    });
+
+    it("hides a URL and a header value also as the server gets them, without the white space", () => {
+      const secrets = mcpSecrets({
+        buzz: {
+          type: "http",
+          url: "http://127.0.0.1:41000/mcp/path-token-0123\n",
+          headers: { Authorization: "Bearer bearer-token-0123\n" },
+        },
+      });
+
+      expect(
+        redactSecrets(
+          "http://127.0.0.1:41000/mcp/path-token-0123 rejected Bearer bearer-token-0123",
+          secrets,
+        ),
+      ).toBe("[REDACTED] rejected [REDACTED]");
+      expect(redactSecrets("unknown token bearer-token-0123.", secrets)).toBe(
+        "unknown token [REDACTED].",
+      );
+    });
+
+    it("hides the longer of two overlapping secrets first", () => {
+      expect(
+        redactSecrets(
+          "Bearer abcdefgh1234, then abcdefgh1234",
+          new Set(["abcdefgh1234", "Bearer abcdefgh1234"]),
+        ),
+      ).toBe("[REDACTED], then [REDACTED]");
     });
   });
 

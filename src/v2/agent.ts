@@ -1595,6 +1595,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       session.trace = new TurnTrace(this.telemetry, sessionId, this.logger, {
         systemPrompt: systemPromptText(options.systemPrompt),
         model: () => session.config.currentModel().id,
+        secrets: session.traceSecrets,
       });
     }
     // The SDK calls `onProcessExit`, which its typings do not have, when the
