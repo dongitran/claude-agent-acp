@@ -117,6 +117,7 @@ import {
 import { SettingsManager } from "../settings.js";
 import { STARTUP_FAILURE_RESULTS_ENV, startupFailureError } from "../startup-failure.js";
 import { createPostToolUseHook } from "../tools.js";
+import { initTelemetry, systemPromptText, type TelemetryService } from "../telemetry.js";
 import { Pushable } from "../utils.js";
 import { V2_SESSION_CAPABILITIES } from "./initialize.js";
 import {
@@ -148,6 +149,7 @@ import {
   withClientHooks,
 } from "./setup.js";
 import { replaySessionHistory, type SubagentReplay } from "./subagent-replay.js";
+import { TurnTrace } from "./turn-trace.js";
 import { SubscriptionGuard } from "./subscription-guard.js";
 
 /** The sessions per `session/list` page. */
@@ -315,6 +317,8 @@ class V2Agent implements AgentHandle, SessionConnection {
   promptSuggestions: PromptSuggestionForms = { meta: false, update: false };
   /** Whether the client declared `session.rewind`, read at `initialize`. */
   rewind = false;
+  /** Phoenix tracing, when an OTLP endpoint is configured (see `telemetry.ts`). */
+  private readonly telemetry: TelemetryService | null;
 
   constructor(
     private readonly ctx: v2.AgentContext,
@@ -322,6 +326,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     /** Serves the client's `acp` MCP servers to Claude Code (see `mcp-servers.ts`). */
     private readonly mcp: McpOverAcp,
   ) {
+    this.telemetry = initTelemetry(logger);
     this.sessionIndex = new V2SessionIndex({
       logError: (message, error) => logger.error(`[session-index] ${message}:`, error),
       liveSessionState: (id) => this.restarts.indexSession(id)?.indexState(),
@@ -1586,6 +1591,12 @@ class V2Agent implements AgentHandle, SessionConnection {
       ...(optionsOnly &&
         cliProbeOptions(querySettings, client?.managedSettings, settings.getUserSettings())),
     };
+    if (this.telemetry) {
+      session.trace = new TurnTrace(this.telemetry, sessionId, this.logger, {
+        systemPrompt: systemPromptText(options.systemPrompt),
+        model: () => session.config.currentModel().id,
+      });
+    }
     // The SDK calls `onProcessExit`, which its typings do not have, when the
     // process that it spawned exits. It does not for the process of a
     // client's `spawnClaudeCodeProcess`.

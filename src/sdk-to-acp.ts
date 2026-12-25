@@ -212,7 +212,7 @@ function isTaskTool(toolName: string): boolean {
  *  produces a streamed tool_call/tool_call_update — which means a
  *  permission-surfaced tool_call for them (see `ensureToolCallEmitted`) must be
  *  resolved explicitly at tool_result time. */
-function shouldEmitToolCall(toolName: string): boolean {
+export function shouldEmitToolCall(toolName: string): boolean {
   return toolName !== "TodoWrite" && !isTaskTool(toolName);
 }
 

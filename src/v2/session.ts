@@ -91,6 +91,7 @@ import {
 import { agentFileChangeReportMeta } from "../file-change-audit.js";
 import type { AirSupport } from "./air.js";
 import { TurnFileChanges } from "./file-changes.js";
+import type { TurnTrace } from "./turn-trace.js";
 import { SessionCommands } from "./commands.js";
 import type { SessionConfig } from "./config.js";
 import {
@@ -255,6 +256,8 @@ export class V2Session implements RequestTarget {
    * process. The agent's `startQuery` sets it.
    */
   processExit: Promise<void> = Promise.resolve();
+  /** The Phoenix tracing of the session, when it is on. The agent's `startQuery` sets it. */
+  trace: TurnTrace | undefined;
   /** Set by {@link start}. */
   private query: Query | undefined;
   /** The query to read account data such as the usage through, while the session is open. */
@@ -352,7 +355,10 @@ export class V2Session implements RequestTarget {
       titledSession: () => (this.query && !this.closed ? titled : undefined),
       clientTitle: (title) => connection.clientTitle(title),
     });
-    this.output.onAgentText = (content) => this.reports.agentText(content);
+    this.output.onAgentText = (content) => {
+      this.reports.agentText(content);
+      this.trace?.answerText(content);
+    };
     this.fileChanges = TurnFileChanges.create(connection.air.fileChangeReport, {
       cwd,
       additionalDirectories: [...workspaceDirectories],
@@ -732,6 +738,7 @@ export class V2Session implements RequestTarget {
           this.adapterCommands.pushed(uuid);
           this.input.push(message);
           this.reports.promptQueued(request.prompt);
+          this.trace?.pushed(uuid, request.prompt, message.priority, this.foreground);
         });
     });
   }
@@ -1207,6 +1214,7 @@ export class V2Session implements RequestTarget {
     }
     // Before the tasks take a subagent's messages: its file edits are the turn's.
     this.fileChanges?.message(message);
+    this.trace?.message(message);
     // Task events, and a subagent's messages, which go to its session.
     // What a task reads from a subagent's history is read before the next message.
     if (this.tasks.handle(message)) return this.tasks.handled();
@@ -1409,6 +1417,7 @@ export class V2Session implements RequestTarget {
    */
   private promptStarted(uuid: string): void {
     if (this.stopped.promptStarted(uuid, this.foreground)) return;
+    this.trace?.promptTaken(uuid);
     // Claude Code takes its prompts in order: the work that a cancel stopped
     // has ended, also when the cancel came while it ran nothing.
     this.tasks.foregroundCancelEnded();
@@ -1628,6 +1637,9 @@ export class V2Session implements RequestTarget {
       this.reports.turnEnded();
       this.foreground = false;
       this.reportedState = "idle";
+      this.trace?.turnEnded(
+        this.cancelledWork ? { stopReason: "cancelled" } : { stopReason: "error", error: failure },
+      );
       this.send({
         sessionUpdate: "state_update",
         state: "idle",
@@ -1701,9 +1713,14 @@ export class V2Session implements RequestTarget {
     this.fileChanges?.turnClosed(cancelled);
     this.foreground = false;
     turnEnded(this);
-    this.lastTurnFailed =
-      idleOutcome(this.lastEnd, this.cancelledWork, this.turnReport, this.turnCommand !== undefined)
-        .stopReason === "error";
+    const outcome = idleOutcome(
+      this.lastEnd,
+      this.cancelledWork,
+      this.turnReport,
+      this.turnCommand !== undefined,
+    );
+    this.lastTurnFailed = outcome.stopReason === "error";
+    this.trace?.turnEnded(outcome);
     this.reportState();
     this.cancelledWork = false;
     this.output.cancelled = false;
@@ -1856,6 +1873,7 @@ export class V2Session implements RequestTarget {
     if (prompt) {
       this.localCommands.delete(uuid);
       this.fileChanges?.promptFailed(uuid, error);
+      this.trace?.promptFailed(uuid, error);
       prompt.reject(error);
     }
     if (steered && !this.cycleOpen) void this.endTurn();

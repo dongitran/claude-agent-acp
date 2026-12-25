@@ -64,6 +64,7 @@ import {
   initTelemetry,
   parseNostrContext,
   parseSteeredMessage,
+  promptTraceText,
   systemPromptText,
   type TelemetryService,
   type TurnSpanHandle,
@@ -2903,10 +2904,6 @@ export class ClaudeAcpAgent {
     // Local-only commands (e.g. `/clear`) return a result without replaying the
     // user message, so the consumer can't promote the turn from the echo.
     const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
-    const textBlocks = params.prompt
-      .filter((c): c is { type: "text"; text: string } => c.type === "text")
-      .map((c) => c.text);
-    const combinedPromptText = textBlocks.join("\n\n");
     const isLocalOnlyCommand =
       firstText.startsWith("/") && LOCAL_ONLY_COMMANDS.has(firstText.split(" ", 1)[0]);
 
@@ -2985,14 +2982,12 @@ export class ClaudeAcpAgent {
     // the consumer is running.
     let telemetryHandle: TurnSpanHandle | undefined;
     if (this.telemetry) {
-      const nostrMeta = parseNostrContext(combinedPromptText);
-      const promptForSpan =
-        textBlocks.find((t) => t.includes("Event ID:")) ?? (firstText || combinedPromptText);
+      const { text, allText } = promptTraceText(params.prompt);
       telemetryHandle = this.telemetry.startTurnSpan(
         params.sessionId,
-        promptForSpan,
+        text,
         session.models?.currentModelId,
-        nostrMeta,
+        parseNostrContext(allText),
         { systemPrompt: session.telemetrySystemPrompt },
       );
     }
@@ -3712,18 +3707,13 @@ export class ClaudeAcpAgent {
     const handle = turn.telemetryHandle;
     if (!handle) return;
     try {
-      const textBlocks = prompt
-        .filter((c): c is { type: "text"; text: string } => c.type === "text")
-        .map((c) => c.text);
-      const combined = textBlocks.join("\n\n");
-      // As a turn's own span takes its prompt: the block that holds the Buzz event, else the first text.
-      const firstText = prompt[0]?.type === "text" ? prompt[0].text : "";
-      const text = textBlocks.find((t) => t.includes("Event ID:")) ?? (firstText || combined);
+      // As a turn's own span takes its prompt.
+      const { text, allText } = promptTraceText(prompt);
       handle.startSteerSpan({
         uuid,
         text,
         priority,
-        nostrMeta: parseSteeredMessage(combined),
+        nostrMeta: parseSteeredMessage(allText),
         arrivedAt,
       });
     } catch (error) {

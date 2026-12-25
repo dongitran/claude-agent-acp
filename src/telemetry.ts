@@ -614,6 +614,25 @@ export interface TelemetryInitOptions {
   spanProcessors?: SpanProcessor[];
 }
 
+/**
+ * What a trace reads of a prompt or a steered message: `text`, what its span shows (the block that holds the Buzz
+ * event, else the first block's text, else every text block), and `allText`, every text block, where the ids are read.
+ */
+export function promptTraceText(prompt: ReadonlyArray<{ type: string; text?: string }>): {
+  text: string;
+  allText: string;
+} {
+  const textBlocks = prompt.flatMap((block) =>
+    block.type === "text" && typeof block.text === "string" ? [block.text] : [],
+  );
+  const allText = textBlocks.join("\n\n");
+  const firstText = prompt[0]?.type === "text" ? (prompt[0].text ?? "") : "";
+  return {
+    text: textBlocks.find((t) => t.includes("Event ID:")) ?? (firstText || allText),
+    allText,
+  };
+}
+
 /** The text of the system prompt a session was created with: the string itself, or what it appends to a preset. */
 export function systemPromptText(systemPrompt: unknown): string | undefined {
   if (typeof systemPrompt === "string") return systemPrompt || undefined;
