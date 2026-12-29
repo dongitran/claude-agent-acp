@@ -127,6 +127,20 @@ with replay, `session/close`, `session/prompt`, `session/cancel`), `session/dele
 compaction, display terminals for commands, permission requests, elicitation, providers, auth, and
 [subagents](#subagent-sessions). Steering and the AIR extensions are v1 only for now.
 
+### Several logins
+
+Set `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, … beside `CLAUDE_CODE_OAUTH_TOKEN` and the adapter takes them one at a time, in
+that order. A login that hits its usage limit is left until the limit resets, and a login that is refused (expired or
+revoked) is left for an hour. The session then resumes its conversation on the next free login before its next turn, and
+goes back to the first login in new sessions once that one is free again.
+
+The turn that hit the limit still ends with its error, so a client that retries gets its answer on the new login.
+Switching logins costs one full prompt cache miss. The adapter processes of one machine share what is blocked through
+`acp-credential-state.json` in the Claude config directory, which holds token hashes only. Claude Code gets one token,
+not the numbered ones. A provider set with `providers/set`, an API key or an auth token keeps its own credential.
+
+Each token should belong to its own account: two tokens of one account share its limits.
+
 ## Contribution Policy
 
 This project does not require a Contributor License Agreement (CLA). Instead, contributions are accepted under the following terms:

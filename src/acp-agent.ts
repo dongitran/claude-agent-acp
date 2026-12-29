@@ -93,6 +93,7 @@ import {
   SDKMessage,
   SDKMessageOrigin,
   SDKPartialAssistantMessage,
+  SDKRateLimitInfo,
   SDKSystemMessage,
   SessionMessage,
   SDKUserMessage,
@@ -240,6 +241,7 @@ import {
 } from "./permissions/presentation.js";
 import { decodeClaudePermissionResponse } from "./permissions/response.js";
 import { SettingsManager } from "./settings.js";
+import { CredentialPool, loginBlock, type TurnFailure } from "./credential-pool.js";
 import {
   activeUsageLimitMessage,
   airSessionFailureCapabilityMeta,
@@ -1604,6 +1606,10 @@ export type Session = {
   needsSignOutRespawn?: boolean;
   /** The in-flight recreation, so turns that arrive together share one. */
   signOutRespawn?: Promise<void>;
+  /** The pooled login this query runs on (see `credential-pool.ts`). */
+  login?: number;
+  /** The latest `rate_limit_event` of this query. */
+  rateLimit?: SDKRateLimitInfo;
 } & sessionIndex.SessionIndexFields;
 
 /** Result-message origin kinds that mark an AUTONOMOUS cycle — work the
@@ -2876,6 +2882,9 @@ export class ClaudeAcpAgent {
 
   telemetry: TelemetryService | null = null;
 
+  /** The Claude logins this process takes turns with, if it has several. */
+  private logins?: CredentialPool;
+
   constructor(
     client: AcpClient,
     logger?: Logger,
@@ -2896,6 +2905,10 @@ export class ClaudeAcpAgent {
     this.sessions = {};
     this.client = new ChangedMetaClient(client, () => this.toolCallCapabilities.air.client);
     this.logger = logger ?? console;
+    this.logins = CredentialPool.fromEnv(process.env, undefined, (message) =>
+      this.logger.error(message),
+    );
+    if (this.logins) this.logger.log(`${this.logins.size} Claude logins, used one at a time`);
     this.telemetry = initTelemetry(this.logger);
     this.exitPlan = new ExitPlanCoordinator<Session, Turn>({
       currentSession: (id) => this.sessions[id],
@@ -4270,18 +4283,53 @@ export class ClaudeAcpAgent {
    *  `steer` injecting into it, say. Recreating there would close the stream
    *  under the turn and kill output the user is watching, so the flag waits for
    *  the next turn boundary. A sign-out is not affected: it closed the stream
-   *  when it marked the session, and a closed stream recreates immediately. */
+   *  when it marked the session, and a closed stream recreates immediately.
+   *
+   *  A session whose pooled login is out is recreated the same way, on a free
+   *  one (`loginIsOut`). */
   private respawnSignedOutSession(
     sessionId: string,
     session: Session,
   ): Promise<Session> | undefined {
-    if (!session.needsSignOutRespawn) {
+    if (!session.needsSignOutRespawn && !this.loginIsOut(session)) {
       return undefined;
     }
     if (!session.queryClosed && (session.turnQueue ?? []).some((turn) => !turn.settled)) {
       return undefined;
     }
     return this.awaitSignOutRespawn(sessionId, session);
+  }
+
+  /** True when the session's pooled login is blocked and another one is free. */
+  private loginIsOut(session: Session): boolean {
+    return session.login !== undefined && !!this.logins?.shouldLeave(session.login);
+  }
+
+  /** Blocks the pooled login of a failed turn when the failure is the login's
+   *  (`loginBlock`). With another login free, returns what the turn's error
+   *  should say; the next turn recreates the query on that login. */
+  private leaveFailedLogin(
+    sessionId: string,
+    session: Session,
+    failure: TurnFailure,
+  ): { refused: boolean; message: string } | undefined {
+    const { logins } = this;
+    const { login } = session;
+    const block = logins && login !== undefined ? loginBlock(failure) : undefined;
+    if (!logins || login === undefined || !block) return undefined;
+    logins.block(login, block.until);
+    const why = block.refused ? "was refused" : "hit its usage limit";
+    const what = `login ${login + 1} of ${logins.size} ${why}, out until ${new Date(block.until).toISOString()}`;
+    if (!logins.shouldLeave(login)) {
+      this.logger.log(`Session ${sessionId}: ${what}; no other login is free`);
+      return undefined;
+    }
+    const next = logins.select() + 1;
+    this.logger.log(`Session ${sessionId}: ${what}; the next turn runs on login ${next}`);
+    return {
+      refused: block.refused,
+      message: `Login ${login + 1} of ${logins.size} ${why}; the next turn runs on login ${next}.`,
+    };
   }
 
   private async awaitSignOutRespawn(sessionId: string, session: Session): Promise<Session> {
@@ -4358,7 +4406,9 @@ export class ClaudeAcpAgent {
       }
       // Already replaced by a provider restart, or closed.
       if (this.sessions[sessionId] !== session) return;
-      this.logger.log(`Recreating Claude session ${sessionId} after a sign-out`);
+      this.logger.log(
+        `Recreating Claude session ${sessionId} ${session.needsSignOutRespawn ? "after a sign-out" : "on another login"}`,
+      );
       try {
         // The signed-out turn may be the first, so the conversation may not be saved yet.
         await this.replaceSessionQuery(sessionId, session, creationParams);
@@ -7214,6 +7264,18 @@ export class ClaudeAcpAgent {
             const startedByClaudeCode =
               message.origin != null && AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind);
             const isAutonomousResult = startedByClaudeCode && !answersPendingPrompt(message);
+            // A cycle the pooled login failed, the user's or one Claude Code
+            // started itself, moves the session off it before its next turn.
+            const switched = message.is_error
+              ? this.leaveFailedLogin(params.sessionId, session, {
+                  errorKind: lastAssistantError,
+                  usageLimitMessage: lastAssistantWasUsageLimit,
+                  loginRequired: isLoginRequiredText(
+                    message.subtype === "success" ? message.result : message.errors.join(", "),
+                  ),
+                  rateLimit: session.rateLimit,
+                })
+              : undefined;
             // A placeholder result (`num_turns: 0`, see below) comes before
             // the followup that answers it, so the autonomous turn goes on.
             if (
@@ -7759,6 +7821,17 @@ export class ClaudeAcpAgent {
               session.lastTurnFailed =
                 !session.cancelled && (message.is_error || message.subtype !== "success");
               this.sessionIndex.onOwnSessionChanged(params.sessionId);
+
+              // Not as a sign-in problem while another login takes over:
+              // clients such as buzz-acp drop such a turn without a retry.
+              if (switched?.refused && session.activeTurn && !session.activeTurn.settled) {
+                await failActiveWithSessionFailure(
+                  "provider_error",
+                  internalErrorForClient(errorKindData(lastAssistantError), switched.message),
+                  switched.message,
+                );
+                break;
+              }
 
               if (!message.is_error && lastAssistantModel !== null) {
                 const activeTurnId = session.activeTurn?.promptUuid;
@@ -8502,6 +8575,22 @@ export class ClaudeAcpAgent {
             }
 
             if (message.type === "assistant" && isSyntheticLoginMessage(message.message)) {
+              const switched =
+                session.activeTurn && !session.activeTurn.settled
+                  ? this.leaveFailedLogin(params.sessionId, session, {
+                      errorKind: message.error,
+                      usageLimitMessage: false,
+                      loginRequired: true,
+                    })
+                  : undefined;
+              if (switched) {
+                await failActiveWithSessionFailure(
+                  "provider_error",
+                  internalErrorForClient(errorKindData(message.error), switched.message),
+                  switched.message,
+                );
+                break;
+              }
               await failActiveWithSessionFailure(
                 "auth_required",
                 RequestError.authRequired(),
@@ -8727,6 +8816,7 @@ export class ClaudeAcpAgent {
             break;
           }
           case "rate_limit_event": {
+            session.rateLimit = message.rate_limit_info;
             if (lastAssistantTotalUsage !== null) {
               await sendUpdate({
                 sessionId: params.sessionId,
@@ -12167,7 +12257,7 @@ export class ClaudeAcpAgent {
           env: { ...configuredSettingsObject?.env, ...providerEnv },
         }
       : configuredSettingsObject;
-    const env = {
+    const sessionEnv = {
       ...process.env,
       ...userProvidedOptions?.env,
       // Client-managed LLM routing: `providers/set` config wins, else the
@@ -12177,13 +12267,18 @@ export class ClaudeAcpAgent {
       // Opt-in to session state events like when the agent is idle
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
     };
+    // With several logins (credential-pool.ts) the query runs on the first free
+    // one, unless a provider or the client authenticates it another way.
+    const login = this.logins?.covers(sessionEnv) ? this.logins.select() : undefined;
+    const env = this.logins ? this.logins.applyTo(sessionEnv, login) : sessionEnv;
     // Scopes the context-window cache to this query's backend (see
     // `contextWindowCache`). Derived from the same `env` object handed to the
     // SDK, so per-session `_meta` env routing and ambient process-env routing
     // are distinguished exactly as the CLI will see them.
     const providerCacheKey = providerCacheKeyFor(env);
     this.logger.log(
-      `[session/query] sessionId=${sessionId} resume=${creationOpts?.resume ?? "none"} apiType=${resolvedProvider?.apiType ?? "native"} baseUrl=${resolvedProvider?.baseUrl ?? "native"}`,
+      `[session/query] sessionId=${sessionId} resume=${creationOpts?.resume ?? "none"} apiType=${resolvedProvider?.apiType ?? "native"} baseUrl=${resolvedProvider?.baseUrl ?? "native"}` +
+        (login === undefined ? "" : ` login=${login + 1}/${this.logins!.size}`),
     );
 
     // Both forms of native subagent sessions report the configuration of a child.
@@ -12654,6 +12749,7 @@ export class ClaudeAcpAgent {
       this.sessions[sessionId] = {
         query: q,
         input: input,
+        ...(login !== undefined && { login }),
         telemetrySystemPrompt: systemPromptText(systemPrompt),
         cancelled: false,
         resumedFromHistory: creationOpts.resume !== undefined,
