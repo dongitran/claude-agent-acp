@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
   workflow_dispatch:
 
 permissions:
@@ -49,9 +49,9 @@ jobs:
     name: Publish to npm
     runs-on: ubuntu-latest
     needs: build
-    # Publish only after a merge to main passes CI. A version already on npm is skipped,
-    # so bump "version" in package.json in the PR that should release.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Publish only after a merge to main or to a release/x.y branch passes CI. A version already on
+    # npm is skipped, so bump "version" in package.json in the PR that should release.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) and provenance; no NPM_TOKEN secret
@@ -86,4 +86,11 @@ jobs:
 
       - name: Publish
         if: steps.publish_check.outputs.should_publish == 'true'
-        run: npm publish --provenance --access public
+        # A release/x.y branch carries an older line, so its versions get their own dist-tag and
+        # never move `latest`.
+        run: |
+          tag=latest
+          case "$GITHUB_REF" in
+            refs/heads/release/*) tag="release-${GITHUB_REF#refs/heads/release/}" ;;
+          esac
+          npm publish --provenance --access public --tag "$tag"
