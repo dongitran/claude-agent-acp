@@ -19,7 +19,11 @@ import { AUTONOMOUS_RESULT_ORIGINS } from "../result-end.js";
 import { isSyntheticLoginMessage } from "../message-filters.js";
 import { resultEnd, turnErrorData } from "../result-end.js";
 import { isQuotaExceeded } from "../quota-status.js";
-import { messageText, providerFailureCategory } from "../session-failure-extension.js";
+import {
+  isSyntheticUsageLimitMessage,
+  messageText,
+  providerFailureCategory,
+} from "../session-failure-extension.js";
 import {
   getMatchingModelUsage,
   modelUsageIncrement,
@@ -72,6 +76,13 @@ export function idleOutcome(
 ): IdleOutcome {
   const spent = end ? { _meta: end._meta } : prompted ? NOTHING_SPENT : {};
   if (cancelled) return { stopReason: "cancelled", ...spent };
+  // The login ran out and another one is free: the turn fails as one to retry,
+  // not as a sign-in or a quota wait that a client gives up or waits on.
+  if (report?.otherLogin) {
+    return failed(
+      RequestError.internalError(turnErrorData(report.errorKind, undefined), report.otherLogin),
+    );
+  }
   // Claude Code's sign-in message fails the turn.
   if (report?.loginRequired) return failed(RequestError.authRequired());
   if (!end) return { stopReason: "end_turn", ...spent };
@@ -123,6 +134,10 @@ export class TurnReport {
   rateLimit: SDKRateLimitInfo | undefined;
   /** Claude Code showed its sign-in message ("Not logged in · Please run /login"). */
   loginRequired = false;
+  /** The latest assistant message is Claude Code's usage limit banner. */
+  usageLimit = false;
+  /** The turn failed on a login that is out, and another one is free: its error says this. */
+  otherLogin: string | undefined;
   /** The explanation of the turn's refusal. */
   refusalExplanation: string | undefined;
   /**
@@ -150,6 +165,7 @@ export class TurnReport {
    */
   assistant(message: SDKAssistantMessage): boolean {
     if (message.error) this.errorKind = message.error;
+    this.usageLimit = isSyntheticUsageLimitMessage(message.message);
     if (message.message.stop_reason === "refusal") {
       this.refusalExplanation =
         message.message.stop_details?.explanation ?? this.refusalExplanation;
@@ -191,6 +207,8 @@ export class TurnReport {
     this.errorKind = undefined;
     this.rateLimit = undefined;
     this.loginRequired = false;
+    this.usageLimit = false;
+    this.otherLogin = undefined;
     this.refusalExplanation = undefined;
     this.apiError = undefined;
   }

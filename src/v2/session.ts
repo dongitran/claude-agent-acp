@@ -55,7 +55,8 @@ import type {
   SDKUserMessage,
   SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "../result-end.js";
+import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult, resultEnd } from "../result-end.js";
+import type { TurnFailure } from "../credential-pool.js";
 import { promptToClaude } from "../prompt-to-claude.js";
 import type { Logger } from "../logger.js";
 import {
@@ -145,6 +146,12 @@ export interface SessionConnection {
   /** A turn of the session failed for a missing login (`authRequired`). */
   signedOut(sessionId: string): void;
   /**
+   * A turn of `session` failed. With several logins (`credential-pool.ts`),
+   * blocks the session's login if the failure is its, and returns what the
+   * turn's error says when another login is free.
+   */
+  loginFailed(session: V2Session, failure: TurnFailure): string | undefined;
+  /**
    * Account rate-limit info arrived on a session's SDK stream. Returns the
    * usage read to wait for, if any (see `QuotaStatusReporter.noteRateLimit`).
    */
@@ -188,6 +195,8 @@ const PROCESS_EXIT_TIMEOUT_MS = 10_000;
 export class V2Session implements RequestTarget {
   lastTurnEndedAt?: number;
   lastTurnFailed = false;
+  /** The pooled login this query runs on (see `credential-pool.ts`). */
+  login?: number;
   private lastTotalCostUsd?: number;
   /** The prompts not inserted yet, by uuid. */
   private readonly pending = new Map<string, PendingPrompt>();
@@ -1516,6 +1525,8 @@ export class V2Session implements RequestTarget {
     this.reports.result(message);
     this.lastTotalCostUsd = message.total_cost_usd;
     this.connection.sessionIndexChanged(this.sessionId);
+    // Before the notice and the idle below, which carry the failure.
+    this.leaveFailedLogin(message);
     // Before the result's text below, which can repeat the failed request's.
     this.reportApiError(end);
     // "No, keep planning" interrupted the cycle: the turn ends cancelled.
@@ -1560,6 +1571,20 @@ export class V2Session implements RequestTarget {
       this.output.agentMessage(message.result, message.uuid);
     }
     return this.endTurn();
+  }
+
+  /** A failed result can be the fault of the session's pooled login. */
+  private leaveFailedLogin(result: SDKResultMessage): void {
+    const ended = resultEnd(result);
+    this.turnReport.otherLogin =
+      "error" in ended
+        ? this.connection.loginFailed(this, {
+            errorKind: this.turnReport.errorKind,
+            usageLimitMessage: this.turnReport.usageLimit,
+            loginRequired: ended.loginRequired || this.turnReport.loginRequired,
+            rateLimit: this.turnReport.rateLimit,
+          })
+        : undefined;
   }
 
   /**

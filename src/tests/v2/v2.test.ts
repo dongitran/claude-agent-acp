@@ -13,6 +13,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import {
   forkSession,
@@ -1427,6 +1428,121 @@ describe("ACP v2 core", () => {
             prompt: PROMPT,
           }),
         ).rejects.toMatchObject({ code: -32002 });
+      });
+    });
+  });
+
+  describe("with several logins (credential-pool.ts)", () => {
+    const ONE = "token-one-000000000000";
+    const TWO = "token-two-000000000000";
+    const LIMIT_TEXT = "You've hit your session limit · resets 3pm";
+
+    beforeEach(() => {
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", ONE);
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN_2", TWO);
+      vi.stubEnv("ANTHROPIC_API_KEY", undefined);
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", undefined);
+    });
+
+    const login = (claude: FakeClaudeCode) => claude.options.env!.CLAUDE_CODE_OAUTH_TOKEN;
+    /** What Claude Code sends for a turn whose login failed with `text`. */
+    const failedTurn = (text: string, error: string) => [
+      { ...syntheticAssistant(text), error },
+      result({ is_error: true, result: text }),
+    ];
+    const limitedTurn = () => [
+      {
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          resetsAt: Math.floor(Date.now() / 1000) + 3600,
+          rateLimitType: "five_hour",
+        },
+        uuid: randomUUID(),
+      },
+      ...failedTurn(LIMIT_TEXT, "rate_limit"),
+    ];
+
+    /** Sends the prompt `index` of `claude`, answers it with `messages`, and returns the idle. */
+    const runTurn = async (
+      client: ReturnType<typeof v2Client>,
+      agent: v2.ClientContext,
+      sessionId: string,
+      claude: () => FakeClaudeCode,
+      index: number,
+      messages: Array<Record<string, unknown>>,
+    ) => {
+      const idles = () =>
+        client.sessionUpdates.filter(
+          (update) => update.sessionUpdate === "state_update" && update.state === "idle",
+        );
+      const before = idles().length;
+      void agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: PROMPT });
+      await vi.waitFor(() => expect(claude().prompts.length).toBeGreaterThan(index));
+      claude().send(lifecycle(claude().prompts[index]!, "started"));
+      for (const message of messages) claude().send(message);
+      await vi.waitFor(() => expect(idles().length).toBeGreaterThan(before));
+      return idles().at(-1) as { stopReason: string; error?: { code: number; message: string } };
+    };
+
+    it("moves a session to the next login after a usage limit, and resumes it", async () => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        const sessionId = response.sessionId;
+        expect(login(claude)).toBe(ONE);
+        expect(claude.options.env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN_2");
+
+        const failed = await runTurn(client, agent, sessionId, () => claude, 0, limitedTurn());
+        // Not -32003, whose `resetsAt` would tell the client to wait.
+        expect(failed.error?.code).toBe(RequestError.internalError().code);
+        expect(failed.error?.message).toContain("login 2");
+        expect(client.quotaUpdates.at(-1)!.pools).not.toEqual([]);
+
+        const second = () => sdk.processes[1]!;
+        const answered = await runTurn(client, agent, sessionId, second, 0, [result()]);
+        expect(answered.stopReason).toBe("end_turn");
+        expect(sdk.processes).toHaveLength(2);
+        expect(login(second())).toBe(TWO);
+        expect(second().options).toMatchObject({ resume: sessionId });
+        // The snapshot is the next account's now.
+        expect(client.quotaUpdates.at(-1)!.pools).toEqual([]);
+      });
+    });
+
+    it("reports a refused login as retryable, not as a sign-in", async () => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response, claude } = await openSession(agent);
+        const failed = await runTurn(
+          client,
+          agent,
+          response.sessionId,
+          () => claude,
+          0,
+          failedTurn("Login expired · Please run /login", "authentication_failed"),
+        );
+        expect(failed.error?.code).not.toBe(RequestError.authRequired().code);
+        expect(failed.error?.message).not.toMatch(/Re-authenticate|API Error: 401/);
+        expect(failed.error?.message).toContain("login 2");
+      });
+    });
+
+    it("moves a session off a login that another session found out, before its prompt", async () => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response: first, claude } = await openSession(agent);
+        const second = await agent.request(v2.methods.agent.session.new, { cwd });
+        const other = sdk.processes.at(-1)!;
+        expect(login(other)).toBe(ONE);
+        await runTurn(client, agent, first.sessionId, () => claude, 0, limitedTurn());
+
+        const restarted = () => sdk.processes[2]!;
+        const answered = await runTurn(client, agent, second.sessionId, restarted, 0, [result()]);
+        expect(answered.stopReason).toBe("end_turn");
+        expect(login(restarted())).toBe(TWO);
+        expect(restarted().options).toMatchObject({ resume: second.sessionId });
+        expect(other.prompts).toHaveLength(0);
       });
     });
   });

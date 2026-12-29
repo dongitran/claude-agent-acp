@@ -67,6 +67,7 @@ import {
   type PromptSuggestionForms,
 } from "../prompt-suggestions.js";
 import { applyProviderRoute, sessionSettings } from "../providers.js";
+import { CredentialPool, type TurnFailure } from "../credential-pool.js";
 import { QuotaStatusReporter } from "../quota-status.js";
 import {
   readHistoryAcrossCompactions,
@@ -319,6 +320,8 @@ class V2Agent implements AgentHandle, SessionConnection {
   rewind = false;
   /** Phoenix tracing, when an OTLP endpoint is configured (see `telemetry.ts`). */
   private readonly telemetry: TelemetryService | null;
+  /** The Claude logins this process takes turns with, if it has several. */
+  private readonly logins?: CredentialPool;
 
   constructor(
     private readonly ctx: v2.AgentContext,
@@ -327,6 +330,10 @@ class V2Agent implements AgentHandle, SessionConnection {
     private readonly mcp: McpOverAcp,
   ) {
     this.telemetry = initTelemetry(logger);
+    this.logins = CredentialPool.fromEnv(process.env, {
+      logger,
+      onAccountChange: () => this.quota.reset(),
+    });
     this.sessionIndex = new V2SessionIndex({
       logError: (message, error) => logger.error(`[session-index] ${message}:`, error),
       liveSessionState: (id) => this.restarts.indexSession(id)?.indexState(),
@@ -505,6 +512,10 @@ class V2Agent implements AgentHandle, SessionConnection {
     this.guard.signedOut(sessionId);
   }
 
+  loginFailed(session: V2Session, failure: TurnFailure): string | undefined {
+    return this.logins?.leave(session.sessionId, session.login, failure);
+  }
+
   rateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
     return this.quota.noteRateLimit(info);
   }
@@ -596,8 +607,10 @@ class V2Agent implements AgentHandle, SessionConnection {
         this.guard.beforePrompt(params.sessionId, query),
       );
     try {
-      this.session(params.sessionId, "prompt");
+      const { login } = this.session(params.sessionId, "prompt");
       this.auth.promptStarted(params.sessionId);
+      // A session whose pooled login is out restarts on another one first.
+      if (this.logins?.shouldLeave(login)) this.restarts.accountMayHaveChanged(params.sessionId);
       const restart = this.restarts.beforePrompt(params.sessionId);
       return restart ? restart.then(prompt) : prompt();
     } catch (error) {
@@ -1495,6 +1508,22 @@ class V2Agent implements AgentHandle, SessionConnection {
         definesAgent: (name) => session.tasks.configs.definesAgent(name),
       },
     );
+    const sessionEnv = {
+      ...process.env,
+      ...client?.env,
+      // The gateway login or the provider (see `auth.ts`).
+      ...routing.env,
+      // `session_state_changed`, which is the session's state.
+      CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
+      ...STARTUP_FAILURE_RESULTS_ENV,
+    };
+    // With several logins the query runs on the first free one, unless a
+    // provider or the client authenticates it another way (credential-pool.ts).
+    const { env, login } = this.logins?.assign(sessionEnv) ?? {
+      env: sessionEnv,
+      login: undefined,
+    };
+    session.login = login;
     // Claude Code applies the env of settings.json after the process env: the
     // route goes into the programmatic settings too. The allowlist of the
     // session models reads the same settings (`sessionModels`).
@@ -1577,15 +1606,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         ],
         ...reportHooks(session),
       }),
-      env: {
-        ...process.env,
-        ...client?.env,
-        // The gateway login or the provider (see `auth.ts`).
-        ...routing.env,
-        // `session_state_changed`, which is the session's state.
-        CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-        ...STARTUP_FAILURE_RESULTS_ENV,
-      },
+      env,
       ...(resume !== undefined ? { resume } : { sessionId }),
       ...(resumeSessionAt !== undefined ? { resumeSessionAt } : {}),
       ...(optionsOnly &&

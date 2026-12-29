@@ -35,6 +35,8 @@
  *   first, so the guard judges the new account. If the restart fails, such
  *   as when the guard refuses the account, the prompt fails with its error
  *   and the session stays as it was, for a retry after a sign-in.
+ * - A pooled login that is out (`credential-pool.ts`): the next prompt at a
+ *   turn boundary restarts the session on a free one, the same way.
  * - A rewind (`session/rewind`, see `session-rewind.ts`): Claude Code cuts
  *   a conversation only when it resumes it, so the new query resumes at the
  *   rewind point. The rewind cancelled the session's work before, and the
@@ -289,7 +291,10 @@ export class SessionRestarts {
     await this.swap(sessionId, session, { keepOnFailure: true, endsAgents: true });
   }
 
-  /** The session's account may have changed: its next prompt at a turn boundary restarts it. */
+  /**
+   * The session's account may have changed, or its pooled login is out
+   * (`credential-pool.ts`): its next prompt at a turn boundary restarts it.
+   */
   accountMayHaveChanged(sessionId: string): void {
     if (this.setups.has(sessionId)) this.accountChanged.add(sessionId);
   }

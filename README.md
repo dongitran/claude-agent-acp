@@ -157,6 +157,22 @@ settings files name (`apiKeyHelper`, `customHeadersHelper`, `proxyAuthHelper`,
 `awsCredentialExport`, `awsAuthRefresh`, `gcpAuthRefresh`, `otelHeadersHelper`). The rest of those
 files applies, so this is a precaution and not a trust boundary.
 
+### Several logins
+
+Set `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, … beside `CLAUDE_CODE_OAUTH_TOKEN` and the adapter takes them one at a time, in
+that order. A login that hits its usage limit is left until the limit resets, and a login that is refused (expired or
+revoked) is left for an hour. A session moves to a free login before its next turn, once Claude is idle in it, and
+resumes its conversation there. A new query starts on the first free login, so login 1 is used again once it is free.
+
+The turn that hit the limit still ends with an error, one that says which login runs next, so a client that retries
+gets its answer there. When no other login is free, the turn's error is the usual quota or sign-in error. Switching
+logins costs a full prompt cache miss. The adapter processes of one machine share what is blocked through
+`acp-credential-state.json` in the Claude config directory, which holds token hashes only. Claude Code gets one token,
+not the numbered ones. A provider set with `providers/set`, an API key, an auth token or a cloud route (Bedrock,
+Vertex, Foundry) keeps its own credential.
+
+Each token should belong to its own account: two tokens of one account share its limits.
+
 ## Contribution Policy
 
 This project does not require a Contributor License Agreement (CLA). Instead, contributions are accepted under the following terms:
