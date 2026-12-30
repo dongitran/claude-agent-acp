@@ -367,7 +367,8 @@ export class QuotaStatusReporter {
     }
   }
 
-  private snapshot(): QuotaStatusResponse {
+  /** The windows reported and read so far, as pools. Reads nothing. */
+  snapshot(): QuotaStatusResponse {
     const now = Date.now();
     const rows = new Map<string, { meter: Meter; event?: WindowEvent; usage?: UsageWindow }>();
     const row = (meter: Meter) => {

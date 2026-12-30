@@ -68,7 +68,7 @@ import {
 } from "../prompt-suggestions.js";
 import { applyProviderRoute, sessionSettings } from "../providers.js";
 import { CredentialPool, type TurnFailure } from "../credential-pool.js";
-import { QuotaStatusReporter } from "../quota-status.js";
+import { QuotaByLogin } from "../quota-by-login.js";
 import {
   readHistoryAcrossCompactions,
   readResumedTail,
@@ -302,7 +302,7 @@ class V2Agent implements AgentHandle, SessionConnection {
   private readonly children = new AnnouncedChildren();
   readonly translator = new V2UpdateTranslator();
   readonly auth: V2Auth;
-  private readonly quota: QuotaStatusReporter;
+  private readonly quota: QuotaByLogin;
   /** The `--hide-claude-auth` subscription guard (see `subscription-guard.ts`). */
   private readonly guard: SubscriptionGuard;
   /** The restarts of the sessions' queries, for a new route or account (see `restarts.ts`). */
@@ -330,10 +330,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     private readonly mcp: McpOverAcp,
   ) {
     this.telemetry = initTelemetry(logger);
-    this.logins = CredentialPool.fromEnv(process.env, {
-      logger,
-      onAccountChange: () => this.quota.reset(),
-    });
+    this.logins = CredentialPool.fromEnv(process.env, { logger });
     this.sessionIndex = new V2SessionIndex({
       logError: (message, error) => logger.error(`[session-index] ${message}:`, error),
       liveSessionState: (id) => this.restarts.indexSession(id)?.indexState(),
@@ -364,11 +361,13 @@ class V2Agent implements AgentHandle, SessionConnection {
       accountChanged: () => this.quota.reset(),
       probed: (kind) => this.guard.probed(kind),
     });
-    this.quota = new QuotaStatusReporter({
+    this.quota = new QuotaByLogin({
       push: (status) => ctx.notify(v2.methods.client.quota.statusUpdate, status),
       logger,
-      liveQuery: () =>
-        [...this.sessions.values()].findLast((session) => session.liveQuery)?.liveQuery,
+      live: () =>
+        [...this.sessions.values()].flatMap(({ login, liveQuery }) =>
+          liveQuery ? [{ login, query: liveQuery }] : [],
+        ),
     });
     this.guard = new SubscriptionGuard(this.auth, logger, (sessionId) =>
       this.restarts.accountMayHaveChanged(sessionId),
@@ -516,12 +515,12 @@ class V2Agent implements AgentHandle, SessionConnection {
     return this.logins?.leave(session.sessionId, session.login, failure);
   }
 
-  rateLimit(info: SDKRateLimitInfo): Promise<void> | undefined {
-    return this.quota.noteRateLimit(info);
+  rateLimit(session: V2Session, info: SDKRateLimitInfo): Promise<void> | undefined {
+    return this.quota.noteRateLimit(session.login, info);
   }
 
-  quotaExceeded(rateLimit: SDKRateLimitInfo, message?: string): RequestError {
-    return this.quota.exceededError(rateLimit, message);
+  quotaExceeded(session: V2Session, rateLimit: SDKRateLimitInfo, message?: string): RequestError {
+    return this.quota.exceededError(session.login, rateLimit, message);
   }
 
   quotaStatus(): Promise<v2.QuotaStatusResponse> {
@@ -697,6 +696,7 @@ class V2Agent implements AgentHandle, SessionConnection {
       messageIdForGrouping,
       sourceIsUnwritten: () => this.sessions.get(params.sessionId)?.isUnwritten() ?? false,
     });
+    this.logins?.follow(sessionId, params.sessionId);
     if (copied) this.sessionIndex.onForkCreated(params.sessionId, sessionId);
     const resume = copied ? sessionId : undefined;
     const session = await this.startSession(sessionId, params, resume, undefined, {
@@ -1517,9 +1517,10 @@ class V2Agent implements AgentHandle, SessionConnection {
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
       ...STARTUP_FAILURE_RESULTS_ENV,
     };
-    // With several logins the query runs on the first free one, unless a
+    // With several logins the query runs on the session's login, unless a
     // provider or the client authenticates it another way (credential-pool.ts).
-    const { env, login } = this.logins?.assign(sessionEnv) ?? {
+    // A query that only reads the options is not the session's.
+    const { env, login } = this.logins?.assign(sessionEnv, optionsOnly ? undefined : sessionId) ?? {
       env: sessionEnv,
       login: undefined,
     };

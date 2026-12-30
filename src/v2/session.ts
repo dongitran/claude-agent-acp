@@ -155,9 +155,9 @@ export interface SessionConnection {
    * Account rate-limit info arrived on a session's SDK stream. Returns the
    * usage read to wait for, if any (see `QuotaStatusReporter.noteRateLimit`).
    */
-  rateLimit(info: SDKRateLimitInfo): Promise<void> | undefined;
+  rateLimit(session: V2Session, info: SDKRateLimitInfo): Promise<void> | undefined;
   /** The `-32003` error of a turn whose rate limit rejected it (see `QuotaStatusReporter`). */
-  quotaExceeded(rateLimit: SDKRateLimitInfo, message?: string): RequestError;
+  quotaExceeded(session: V2Session, rateLimit: SDKRateLimitInfo, message?: string): RequestError;
 }
 
 type PendingPrompt = {
@@ -238,7 +238,7 @@ export class V2Session implements RequestTarget {
   private lifecycleFrames = false;
   /** What the open turn's assistant messages reported about its end (see {@link TurnReport}). */
   private readonly turnReport = new TurnReport((rateLimit, message) =>
-    this.connection.quotaExceeded(rateLimit, message),
+    this.connection.quotaExceeded(this, rateLimit, message),
   );
   /**
    * Whether the conversation holds an entry: the query resumed a stored one,
@@ -1359,7 +1359,7 @@ export class V2Session implements RequestTarget {
       case "rate_limit_event":
         this.turnReport.rateLimit = message.rate_limit_info;
         this.reports.handle(message);
-        return this.connection.rateLimit(message.rate_limit_info);
+        return this.connection.rateLimit(this, message.rate_limit_info);
       default:
         this.report(message);
         return;

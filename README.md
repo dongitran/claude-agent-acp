@@ -159,17 +159,23 @@ files applies, so this is a precaution and not a trust boundary.
 
 ### Several logins
 
-Set `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, … beside `CLAUDE_CODE_OAUTH_TOKEN` and the adapter takes them one at a time, in
-that order. A login that hits its usage limit is left until the limit resets, and a login that is refused (expired or
-revoked) is left for an hour. A session moves to a free login before its next turn, once Claude is idle in it, and
-resumes its conversation there. A new query starts on the first free login, so login 1 is used again once it is free.
+Set `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, … beside `CLAUDE_CODE_OAUTH_TOKEN` and new sessions take the logins in turn,
+from a random first one: with two, sessions run on logins 1, 2, 1, 2, … or on 2, 1, 2, 1, …, so sessions that run at
+the same time are on different accounts. The adapter processes of one machine take the turns together. A session keeps
+its login, since the prompt cache belongs to one account and on another one the whole conversation is new input. For the
+same reason each login caches the system prompt and tools for itself. A fork starts on the login of its source. The adapter remembers that while it runs: a session
+resumed after a restart takes a turn like a new one.
 
-The turn that hit the limit still ends with an error, one that says which login runs next, so a client that retries
-gets its answer there. When no other login is free, the turn's error is the usual quota or sign-in error. Switching
-logins costs a full prompt cache miss. The adapter processes of one machine share what is blocked through
-`acp-credential-state.json` in the Claude config directory, which holds token hashes only. Claude Code gets one token,
-not the numbered ones. A provider set with `providers/set`, an API key, an auth token or a cloud route (Bedrock,
-Vertex, Foundry) keeps its own credential.
+A login that hits its usage limit is left until the limit resets, and a login that is refused (expired or revoked) is
+left for an hour. New sessions skip it. Its sessions move to a free login before their next turn, once Claude is idle in
+them, resume their conversations there and stay there.
+
+The turn that hit the limit still ends with an error, one that says another login takes over, so a client that retries
+gets its answer there. When no other login is free, the turn's error is the usual quota or sign-in error. Two files in
+the Claude config directory, `acp-credential-state.json` (what is blocked) and `acp-credential-rotation.json` (the
+turns), hold token hashes only. Claude Code gets one token, not the numbered ones. A provider set with `providers/set`,
+an API key, an auth token or a cloud route (Bedrock, Vertex, Foundry) keeps its own credential. The quota status a
+client reads shows each login's account as pools of their own, such as "Plan usage (login 2)".
 
 Each token should belong to its own account: two tokens of one account share its limits.
 

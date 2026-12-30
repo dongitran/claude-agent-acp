@@ -8,7 +8,7 @@ import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import type { AcpClient } from "../../acp-client.js";
 import { CredentialPool } from "../../credential-pool.js";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
-import { initializeClient, makeMockQuery } from "../helpers.js";
+import { initializeClient, makeMockQuery, sideloadRefusal } from "../helpers.js";
 import { successfulResultMessage, userEcho } from "./session-doubles.js";
 
 const sdk = vi.hoisted(() => ({
@@ -133,7 +133,7 @@ describe("login failover", { timeout: 10_000 }, () => {
   let cwd: string;
   let behaviours: Record<string, Behaviour>;
   let queries: Array<{ options: Options; login: string }>;
-  let quotas: Array<{ pools: unknown[] }>;
+  let quotas: Array<{ pools: Array<{ poolId: string }> }>;
 
   beforeEach(async () => {
     cwd = await mkdtemp(path.join(tmpdir(), "credential-failover-"));
@@ -143,6 +143,8 @@ describe("login failover", { timeout: 10_000 }, () => {
     vi.stubEnv("ANTHROPIC_API_KEY", undefined);
     vi.stubEnv("ANTHROPIC_AUTH_TOKEN", undefined);
     vi.stubEnv("ANTHROPIC_MODEL", undefined);
+    // The first of the logins that never had a turn.
+    vi.spyOn(Math, "random").mockReturnValue(0);
     behaviours = { [ONE]: "ok", [TWO]: "ok" };
     queries = [];
     quotas = [];
@@ -168,6 +170,7 @@ describe("login failover", { timeout: 10_000 }, () => {
   });
 
   afterEach(async () => {
+    vi.mocked(Math.random).mockRestore();
     await agent.dispose();
     vi.unstubAllEnvs();
     vi.clearAllMocks();
@@ -178,7 +181,7 @@ describe("login failover", { timeout: 10_000 }, () => {
     agent = new ClaudeAcpAgent(
       {
         sessionUpdate: async () => {},
-        quotaStatusUpdate: async (status: { pools: unknown[] }) => {
+        quotaStatusUpdate: async (status: (typeof quotas)[number]) => {
           quotas.push(status);
         },
         authStatusUpdate: async () => {},
@@ -207,6 +210,72 @@ describe("login failover", { timeout: 10_000 }, () => {
     expect(queries[0]!.options.env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN_2");
   });
 
+  it("gives new sessions the logins in turn, and each keeps its own", async () => {
+    const sessions = [await newSession(), await newSession(), await newSession()];
+    for (const sessionId of sessions) {
+      await expect(prompt(sessionId)).resolves.toMatchObject({ stopReason: "end_turn" });
+    }
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, ONE]);
+  });
+
+  it("takes turns with another adapter process", async () => {
+    await newSession();
+    await agent.dispose();
+    await create();
+    await newSession();
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO]);
+  });
+
+  it("starts a session's query again on the session's login", async () => {
+    await newSession();
+    const second = await newSession();
+
+    // Other MCP servers: the adapter replaces the session's query.
+    const mcpServers = [{ name: "tools", command: "true", args: [], env: [] }];
+    await agent.resumeSession({ sessionId: second, cwd, mcpServers });
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, TWO]);
+  });
+
+  it("takes one turn for a session that starts again without refused MCP servers", async () => {
+    // As under a managed `disableSideloadFlags`: a start with MCP servers fails.
+    const start = sdk.query.getMockImplementation()!;
+    sdk.query.mockImplementation((request: { options: Options }) => {
+      const query = start(request);
+      if (Object.keys(request.options.mcpServers ?? {}).length === 0) return query;
+      return Object.assign(query, {
+        initializationResult: async () => {
+          throw sideloadRefusal();
+        },
+      });
+    });
+    const mcpServers = [{ name: "files", command: "/bin/files", args: [], env: [] }];
+    await agent.newSession({ cwd, mcpServers });
+    await agent.newSession({ cwd, mcpServers });
+
+    // Each session's two starts are on one login.
+    expect(queries.map((query) => query.login)).toEqual([ONE, ONE, TWO, TWO]);
+  });
+
+  it("starts a fork on the login of its source", async () => {
+    await newSession();
+    const second = await newSession();
+
+    await agent.unstable_forkSession({ sessionId: second, cwd, mcpServers: [] });
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, TWO]);
+  });
+
+  it("takes no turn for the query that reads the options of a session to be", async () => {
+    await newSession();
+    await agent.sessionOptions({ cwd });
+    await newSession();
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, TWO]);
+  });
+
   it("moves to the next login after a usage limit and resumes the conversation", async () => {
     behaviours[ONE] = "limited";
     const sessionId = await newSession();
@@ -216,32 +285,36 @@ describe("login failover", { timeout: 10_000 }, () => {
 
     // Not -32003, whose `resetsAt` would tell the client to wait.
     expect(error.code).toBe(RequestError.internalError().code);
-    expect(error.message).toContain("login 2");
+    expect(error.message).toContain("another login");
     expect(queries.map((query) => query.login)).toEqual([ONE, TWO]);
     expect(queries[1]!.options.resume).toBe(sessionId);
   });
 
-  it("starts the quota snapshot over on the next login", async () => {
+  it("keeps the quota of each login apart", async () => {
     behaviours[ONE] = "limited";
     const sessionId = await newSession();
     await failure(sessionId);
-    expect(quotas.at(-1)!.pools).not.toEqual([]);
+    const poolIds = () => quotas.at(-1)!.pools.map((pool) => pool.poolId);
+    expect(poolIds()).toEqual(["plan_login1"]);
 
     await prompt(sessionId);
 
-    expect(quotas.at(-1)!.pools).toEqual([]);
+    // Login 1 is still out, whichever login the session is on now.
+    expect(poolIds()).toEqual(["plan_login1"]);
   });
 
   it("moves another session before its turn, without failing it", async () => {
     behaviours[ONE] = "limited";
     const first = await newSession();
-    const second = await newSession();
+    await newSession();
+    // The third session is on login 1 too.
+    const third = await newSession();
 
     await failure(first);
-    await expect(prompt(second)).resolves.toMatchObject({ stopReason: "end_turn" });
+    await expect(prompt(third)).resolves.toMatchObject({ stopReason: "end_turn" });
 
-    expect(queries.map((query) => query.login)).toEqual([ONE, ONE, TWO]);
-    expect(queries[2]!.options.resume).toBe(second);
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, ONE, TWO]);
+    expect(queries[3]!.options.resume).toBe(third);
   });
 
   it("waits for work Claude Code does by itself before it moves a session", async () => {
@@ -271,15 +344,16 @@ describe("login failover", { timeout: 10_000 }, () => {
     expect(queries.map((query) => query.login)).toEqual([ONE, TWO]);
   });
 
-  it("starts a new session on the first free login, also in another process", async () => {
+  it("keeps new sessions off a login that is out, also in another process", async () => {
     behaviours[ONE] = "limited";
     await failure(await newSession());
     await agent.dispose();
     await create();
 
     await expect(prompt(await newSession())).resolves.toMatchObject({ stopReason: "end_turn" });
+    await expect(prompt(await newSession())).resolves.toMatchObject({ stopReason: "end_turn" });
 
-    expect(queries.at(-1)!.login).toBe(TWO);
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, TWO]);
   });
 
   it("keeps the query and the quota error when every login is out", async () => {
@@ -317,7 +391,7 @@ describe("login failover", { timeout: 10_000 }, () => {
       expect(error.code).not.toBe(RequestError.authRequired().code);
       // Clients such as buzz-acp drop a turn without a retry on these texts.
       expect(error.message).not.toMatch(/Re-authenticate|API Error: 401/);
-      expect(error.message).toContain("login 2");
+      expect(error.message).toContain("another login");
       expect(queries.map((query) => query.login)).toEqual([ONE, TWO]);
     },
   );

@@ -1442,6 +1442,12 @@ describe("ACP v2 core", () => {
       vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN_2", TWO);
       vi.stubEnv("ANTHROPIC_API_KEY", undefined);
       vi.stubEnv("ANTHROPIC_AUTH_TOKEN", undefined);
+      // The first of the logins that never had a turn.
+      vi.spyOn(Math, "random").mockReturnValue(0);
+    });
+
+    afterEach(() => {
+      vi.mocked(Math.random).mockRestore();
     });
 
     const login = (claude: FakeClaudeCode) => claude.options.env!.CLAUDE_CODE_OAUTH_TOKEN;
@@ -1485,6 +1491,39 @@ describe("ACP v2 core", () => {
       return idles().at(-1) as { stopReason: string; error?: { code: number; message: string } };
     };
 
+    it("gives new sessions the logins in turn", async () => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await openSession(agent);
+        await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.new, { cwd });
+
+        expect(sdk.processes.map(login)).toEqual([ONE, TWO, ONE]);
+      });
+    });
+
+    it("starts a fork on the login of its source", async () => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await openSession(agent);
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        await agent.request(v2.methods.agent.session.fork, { sessionId, cwd });
+
+        expect(sdk.processes.map(login)).toEqual([ONE, TWO, TWO]);
+      });
+    });
+
+    it("takes no turn for the query that reads the options of a session to be", async () => {
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        await openSession(agent);
+        await agent.request(v2.methods.agent.session.options, { cwd });
+        await agent.request(v2.methods.agent.session.new, { cwd });
+
+        expect(sdk.processes.map(login)).toEqual([ONE, TWO, TWO]);
+      });
+    });
+
     it("moves a session to the next login after a usage limit, and resumes it", async () => {
       const client = v2Client();
       await client.connect(async (agent) => {
@@ -1496,8 +1535,9 @@ describe("ACP v2 core", () => {
         const failed = await runTurn(client, agent, sessionId, () => claude, 0, limitedTurn());
         // Not -32003, whose `resetsAt` would tell the client to wait.
         expect(failed.error?.code).toBe(RequestError.internalError().code);
-        expect(failed.error?.message).toContain("login 2");
-        expect(client.quotaUpdates.at(-1)!.pools).not.toEqual([]);
+        expect(failed.error?.message).toContain("another login");
+        const poolIds = () => client.quotaUpdates.at(-1)!.pools.map((pool) => pool.poolId);
+        expect(poolIds()).toEqual(["plan_login1"]);
 
         const second = () => sdk.processes[1]!;
         const answered = await runTurn(client, agent, sessionId, second, 0, [result()]);
@@ -1505,8 +1545,8 @@ describe("ACP v2 core", () => {
         expect(sdk.processes).toHaveLength(2);
         expect(login(second())).toBe(TWO);
         expect(second().options).toMatchObject({ resume: sessionId });
-        // The snapshot is the next account's now.
-        expect(client.quotaUpdates.at(-1)!.pools).toEqual([]);
+        // Login 1 is still out, whichever login the session is on now.
+        expect(poolIds()).toEqual(["plan_login1"]);
       });
     });
 
@@ -1524,7 +1564,7 @@ describe("ACP v2 core", () => {
         );
         expect(failed.error?.code).not.toBe(RequestError.authRequired().code);
         expect(failed.error?.message).not.toMatch(/Re-authenticate|API Error: 401/);
-        expect(failed.error?.message).toContain("login 2");
+        expect(failed.error?.message).toContain("another login");
       });
     });
 
@@ -1532,16 +1572,18 @@ describe("ACP v2 core", () => {
       const client = v2Client();
       await client.connect(async (agent) => {
         const { response: first, claude } = await openSession(agent);
-        const second = await agent.request(v2.methods.agent.session.new, { cwd });
+        // The second session is on login 2, so the third is on login 1 again.
+        await agent.request(v2.methods.agent.session.new, { cwd });
+        const third = await agent.request(v2.methods.agent.session.new, { cwd });
         const other = sdk.processes.at(-1)!;
         expect(login(other)).toBe(ONE);
         await runTurn(client, agent, first.sessionId, () => claude, 0, limitedTurn());
 
-        const restarted = () => sdk.processes[2]!;
-        const answered = await runTurn(client, agent, second.sessionId, restarted, 0, [result()]);
+        const restarted = () => sdk.processes[3]!;
+        const answered = await runTurn(client, agent, third.sessionId, restarted, 0, [result()]);
         expect(answered.stopReason).toBe("end_turn");
         expect(login(restarted())).toBe(TWO);
-        expect(restarted().options).toMatchObject({ resume: second.sessionId });
+        expect(restarted().options).toMatchObject({ resume: third.sessionId });
         expect(other.prompts).toHaveLength(0);
       });
     });

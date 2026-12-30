@@ -1,17 +1,21 @@
 /**
- * Several Claude logins for one adapter, used one at a time, shared by the v1
- * core and the v2 core.
+ * Several Claude logins for one adapter, used in turn, shared by the v1 core and
+ * the v2 core.
  *
- * `CLAUDE_CODE_OAUTH_TOKEN` is login 1, and `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, …
- * take over in that order. A query runs on one login for as long as it lives, so
- * moving a session means recreating its query, which resumes the conversation.
+ * `CLAUDE_CODE_OAUTH_TOKEN` is login 1, then `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, …
+ * New sessions take the logins in turn, from a random first one, so sessions
+ * that run at the same time are on different accounts. A session then keeps its login: the API's prompt
+ * cache belongs to one account, and on another one the whole conversation is
+ * new input again. A query runs on one login for as long as it lives, so moving
+ * a session means recreating its query, which resumes the conversation.
  *
  * A login that hits its usage limit is blocked until the limit resets, and a
- * login that is refused is blocked for an hour. Queries run on the first login
- * that is not blocked, so login 1 is used again once its limit resets. Blocks
- * are kept in a file under the Claude config directory, which every adapter
- * process of one machine reads. The file holds hashes of the tokens, never the
- * tokens.
+ * login that is refused is blocked for an hour. Its sessions move to a free
+ * login, and new sessions skip it.
+ *
+ * Two files under the Claude config directory, which every adapter process of
+ * one machine reads, hold the blocks and the turns the logins had. They hold
+ * hashes of the tokens, never the tokens.
  */
 
 import { createHash } from "node:crypto";
@@ -77,28 +81,27 @@ export function loginBlock(
 export class CredentialPool {
   /** Blocks this process set. The state file adds those of other processes. */
   private readonly ownBlocks = new Map<string, number>();
-  /** The login of the latest query, for `onAccountChange`. */
-  private latest?: number;
+  /** The turns this process gave out. The rotation file adds those of others. */
+  private readonly ownTurns = new Map<string, number>();
+  /** The login of each session's latest query. */
+  private readonly sessionLogins = new Map<string, number>();
+  private readonly rotationFile: string;
 
   private constructor(
     private readonly tokens: string[],
     private readonly stateFile: string,
     private readonly logger: Logger | undefined,
-    private readonly onAccountChange: (() => void) | undefined,
-  ) {}
+  ) {
+    this.rotationFile = path.join(path.dirname(stateFile), "acp-credential-rotation.json");
+  }
 
-  /**
-   * The pool of the logins in `env`, or undefined with fewer than two.
-   * `onAccountChange` is called when a new query gets another login than the
-   * query before it.
-   */
+  /** The pool of the logins in `env`, or undefined with fewer than two. */
   static fromEnv(
     env: Env,
     {
       stateFile = path.join(claudeConfigDir(), "acp-credential-state.json"),
       logger,
-      onAccountChange,
-    }: { stateFile?: string; logger?: Logger; onAccountChange?: () => void } = {},
+    }: { stateFile?: string; logger?: Logger } = {},
   ): CredentialPool | undefined {
     const primary = env[PRIMARY]?.trim();
     if (!primary) return undefined;
@@ -110,8 +113,8 @@ export class CredentialPool {
       .filter((token): token is string => !!token);
     const tokens = [...new Set([primary, ...others])];
     if (tokens.length < 2) return undefined;
-    logger?.log(`${tokens.length} Claude logins, used one at a time`);
-    return new CredentialPool(tokens, stateFile, logger, onAccountChange);
+    logger?.log(`${tokens.length} Claude logins, taken in turn by sessions`);
+    return new CredentialPool(tokens, stateFile, logger);
   }
 
   get size(): number {
@@ -122,12 +125,26 @@ export class CredentialPool {
     return this.tokens[index]!;
   }
 
-  /** The login a new query runs on: the first one not blocked, or else the one
-   *  whose block ends first. */
+  /** The login whose turn it is: of those not blocked, the one that waited
+   *  longest for a session. With all of them blocked, the one whose block ends
+   *  first. Takes no turn. */
   select(now = Date.now()): number {
     const until = this.blockedUntil();
-    const free = until.findIndex((time) => time <= now);
-    return free >= 0 ? free : until.indexOf(Math.min(...until));
+    const free = until.flatMap((time, index) => (time <= now ? [index] : []));
+    if (free.length === 0) return until.indexOf(Math.min(...until));
+    const turns = this.turns();
+    const longest = Math.min(...free.map((index) => turns[index]!));
+    const waiting = free.filter((index) => turns[index] === longest);
+    // Several only before their first turn. Any of them, so that the containers
+    // sharing the logins don't all start on login 1.
+    return waiting[Math.floor(Math.random() * waiting.length)]!;
+  }
+
+  /** `session` forks the conversation of `source`: it starts on the same login,
+   *  which holds that conversation's prompt cache. */
+  follow(session: string, source: string): void {
+    const login = this.sessionLogins.get(source);
+    if (login !== undefined) this.sessionLogins.set(session, login);
   }
 
   /** True while login `index` is blocked and another one is free. */
@@ -140,32 +157,40 @@ export class CredentialPool {
   block(index: number, until: number): void {
     const key = fingerprint(this.token(index));
     this.ownBlocks.set(key, Math.max(until, this.ownBlocks.get(key) ?? 0));
-    this.save();
+    const now = Date.now();
+    const blocks = readNumbers(this.stateFile);
+    for (const [blocked, end] of this.ownBlocks) {
+      blocks.set(blocked, Math.max(end, blocks.get(blocked) ?? 0));
+    }
+    const live = [...blocks].filter(([, end]) => end > now);
+    this.write(this.stateFile, live, "the login blocks");
   }
 
   /**
-   * The env a new query runs with: without the numbered logins, so the
+   * The env a query of `session` runs with: without the numbered logins, so the
    * session's tools see one login at most. `login` is the login whose token it
    * holds, or undefined when another credential authenticates the query (a
-   * provider, an API key, a client's own token), which then stays.
+   * provider, an API key, a client's own token), which then stays. A query
+   * without a session, such as an options probe, takes no turn.
    */
-  assign(env: Env, now = Date.now()): { env: Env; login: number | undefined } {
-    const login = this.covers(env) ? this.select(now) : undefined;
+  assign(env: Env, session?: string, now = Date.now()): { env: Env; login: number | undefined } {
+    const login = !this.covers(env)
+      ? undefined
+      : session === undefined
+        ? this.select(now)
+        : this.loginOf(session, now);
     const assigned: Env = Object.fromEntries(
       Object.entries(env).filter(([name]) => !NUMBERED.test(name)),
     );
-    if (login !== undefined) {
-      assigned[PRIMARY] = this.token(login);
-      if (this.latest !== undefined && this.latest !== login) this.onAccountChange?.();
-      this.latest = login;
-    }
+    if (login !== undefined) assigned[PRIMARY] = this.token(login);
     return { env: assigned, login };
   }
 
   /**
    * Blocks login `login` after a turn of `sessionId` that failed because of it
    * (`loginBlock`). With another login free, returns the text for the turn's
-   * error, which says that the next turn runs on that one.
+   * error, which says that the next turn runs on another one. Which one is
+   * picked when the session's query starts again.
    */
   leave(sessionId: string, login: number | undefined, failure: TurnFailure): string | undefined {
     const block = login === undefined ? undefined : loginBlock(failure);
@@ -177,9 +202,41 @@ export class CredentialPool {
       this.logger?.log(`${what}; no other login is free`);
       return undefined;
     }
-    const next = this.select() + 1;
-    this.logger?.log(`${what}; the next turn runs on login ${next}`);
-    return `Login ${login + 1} of ${this.size} ${why}; the next turn runs on login ${next}.`;
+    this.logger?.log(`${what}; the next turn runs on another login`);
+    return `Login ${login + 1} of ${this.size} ${why}; the next turn runs on another login.`;
+  }
+
+  /** The login a query of `session` runs on: the one it has while that one is
+   *  not blocked, or else the one whose turn it is. */
+  private loginOf(session: string, now: number): number {
+    let login = this.sessionLogins.get(session);
+    if (login === undefined || this.blockedUntil()[login]! > now) {
+      login = this.select(now);
+      this.take(login);
+      this.sessionLogins.set(session, login);
+    }
+    return login;
+  }
+
+  /** Records a turn of `login`. Two processes that start a session at the same
+   *  instant may both give it to one login; the next turn goes to another. */
+  private take(login: number): void {
+    const stored = readNumbers(this.rotationFile);
+    const turn = Math.max(0, ...stored.values(), ...this.ownTurns.values()) + 1;
+    this.ownTurns.set(fingerprint(this.token(login)), turn);
+    for (const [key, own] of this.ownTurns) {
+      stored.set(key, Math.max(own, stored.get(key) ?? 0));
+    }
+    this.write(this.rotationFile, [...stored], "the login turns");
+  }
+
+  /** The number of each login's latest turn, 0 for one that never had one. */
+  private turns(): number[] {
+    const stored = readNumbers(this.rotationFile);
+    return this.tokens.map((token) => {
+      const key = fingerprint(token);
+      return Math.max(stored.get(key) ?? 0, this.ownTurns.get(key) ?? 0);
+    });
   }
 
   /** Whether a query with `env` authenticates with login 1. */
@@ -193,39 +250,34 @@ export class CredentialPool {
 
   /** When each login is free again, in ms. 0 for a login never blocked. */
   private blockedUntil(): number[] {
-    const stored = this.load();
+    const stored = readNumbers(this.stateFile);
     return this.tokens.map((token) => {
       const key = fingerprint(token);
       return Math.max(stored.get(key) ?? 0, this.ownBlocks.get(key) ?? 0);
     });
   }
 
-  private load(): Map<string, number> {
+  private write(file: string, numbers: [string, number][], what: string): void {
     try {
-      const entries = Object.entries(JSON.parse(fs.readFileSync(this.stateFile, "utf8")));
-      return new Map(entries.filter((entry): entry is [string, number] => Number(entry[1]) > 0));
-    } catch {
-      // Absent until the first block, and a broken file only loses blocks that
-      // the next failure sets again.
-      return new Map();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const temporary = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, JSON.stringify(Object.fromEntries(numbers)), { mode: 0o600 });
+      fs.renameSync(temporary, file);
+    } catch (error) {
+      this.logger?.error(`Could not save ${what} to ${file}: ${error}`);
     }
   }
+}
 
-  private save(): void {
-    const now = Date.now();
-    const blocks = this.load();
-    for (const [key, until] of this.ownBlocks) {
-      blocks.set(key, Math.max(until, blocks.get(key) ?? 0));
-    }
-    const live = Object.fromEntries([...blocks].filter(([, until]) => until > now));
-    try {
-      fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
-      const temporary = `${this.stateFile}.${process.pid}.tmp`;
-      fs.writeFileSync(temporary, JSON.stringify(live), { mode: 0o600 });
-      fs.renameSync(temporary, this.stateFile);
-    } catch (error) {
-      this.logger?.error(`Could not save the login blocks to ${this.stateFile}: ${error}`);
-    }
+/** The positive numbers of a JSON object in `file`. */
+function readNumbers(file: string): Map<string, number> {
+  try {
+    const entries = Object.entries(JSON.parse(fs.readFileSync(file, "utf8")));
+    return new Map(entries.filter((entry): entry is [string, number] => Number(entry[1]) > 0));
+  } catch {
+    // Absent until the first write, and a broken file only loses what the next
+    // writes set again.
+    return new Map();
   }
 }
 

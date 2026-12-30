@@ -109,7 +109,8 @@ import {
   toGoalSnapshot,
 } from "./goal-extension.js";
 import { checklistPlanUpdate, resetPlanUpdates, type SubagentChecklists } from "../plans.js";
-import { isQuotaExceeded, QuotaStatusReporter } from "../quota-status.js";
+import { QuotaByLogin } from "../quota-by-login.js";
+import { isQuotaExceeded } from "../quota-status.js";
 import {
   clientTakesPromptSuggestions,
   promptSuggestionOptions,
@@ -1801,12 +1802,13 @@ export class ClaudeAcpAgent {
   });
   /** The Claude logins this process takes turns with, if it has several. */
   private readonly logins?: CredentialPool;
-  private readonly quotaStatus = new QuotaStatusReporter({
+  private readonly quotaStatus = new QuotaByLogin({
     push: (status) => this.client.quotaStatusUpdate(status),
     logger: { error: (...args) => this.logger.error(...args) },
-    liveQuery: () =>
-      Object.values(this.sessions).findLast((session) => !session.tornDown && !session.queryClosed)
-        ?.query,
+    live: () =>
+      Object.values(this.sessions)
+        .filter((session) => !session.tornDown && !session.queryClosed)
+        .map(({ login, query }) => ({ login, query })),
   });
   /** Last auth identity reported to the client. Undefined means "not determined yet". */
   get currentAuthStatus(): AuthStatus | undefined {
@@ -1921,10 +1923,7 @@ export class ClaudeAcpAgent {
       },
     );
     this.logger = logger ?? console;
-    this.logins = CredentialPool.fromEnv(process.env, {
-      logger: this.logger,
-      onAccountChange: () => this.quotaStatus.reset(),
-    });
+    this.logins = CredentialPool.fromEnv(process.env, { logger: this.logger });
     this.telemetry = initTelemetry(this.logger);
     this.sessionModes = new SessionModeManager({
       getSession: (sessionId) => this.sessions[sessionId],
@@ -2258,6 +2257,7 @@ export class ClaudeAcpAgent {
       messageIdForGrouping,
       sourceIsUnwritten: () => this.sessionIndex.isUnwrittenSession(params.sessionId),
     });
+    this.logins?.follow(sessionId, params.sessionId);
     // The fork row can lack `forkedFrom`: the scan reads it from the first
     // 64 KB of the transcript only. So the fork is held back by its id too.
     if (copied) this.sessionIndex.onForkCreated(params.sessionId, sessionId);
@@ -2599,7 +2599,7 @@ export class ClaudeAcpAgent {
     return this.authStatus.status();
   }
 
-  /** `quota/status` (see {@link QuotaStatusReporter.status}). */
+  /** `quota/status` (see {@link QuotaByLogin.status}). */
   quotaStatusResponse(): Promise<QuotaStatusResponse> {
     return this.quotaStatus.status();
   }
@@ -4182,6 +4182,7 @@ export class ClaudeAcpAgent {
     ) =>
       isQuotaExceeded(errorKind, rateLimit)
         ? this.quotaStatus.exceededError(
+            session.login,
             rateLimit,
             supportsAirSessionFailures(this.clientCapabilities) ? undefined : rawDetail,
           )
@@ -4190,7 +4191,7 @@ export class ClaudeAcpAgent {
     /** The `resetsAt` of the turn's `-32003` (see `turnFailureErrorForClient`), for its failure record. */
     const turnQuotaResetsAt = () =>
       isQuotaExceeded(lastAssistantError, turnRateLimit)
-        ? this.quotaStatus.exceededReset(turnRateLimit).resetsAt
+        ? this.quotaStatus.exceededReset(session.login, turnRateLimit).resetsAt
         : undefined;
 
     const ensureLocalCommandMarkdown = (
@@ -7877,8 +7878,8 @@ export class ClaudeAcpAgent {
           case "rate_limit_event": {
             session.idleCompaction?.noteRateLimit(message.rate_limit_info);
             // Before the turn's result, whose `-32003` reads the usage (see
-            // `QuotaStatusReporter.noteRateLimit`).
-            await this.quotaStatus.noteRateLimit(message.rate_limit_info);
+            // `QuotaByLogin.noteRateLimit`).
+            await this.quotaStatus.noteRateLimit(session.login, message.rate_limit_info);
             turnRateLimit = message.rate_limit_info;
             // With partial messages on, the SDK sends this before the turn's
             // first assistant frame, while there is no usage yet to send it with.
@@ -11053,6 +11054,9 @@ export class ClaudeAcpAgent {
       params.mcpServers,
       (params._meta as NewSessionMeta | undefined)?.claudeCode?.options?.mcpServers,
     );
+    // A new session keeps one id across both starts, so that with several
+    // logins the second one takes no turn of its own.
+    const newSessionId = randomUUID();
     return startAroundRefusedMcpServers(
       // A `session/options` probe starts no MCP servers.
       !creationOpts.optionsOnly && names.length > 0,
@@ -11061,6 +11065,7 @@ export class ClaudeAcpAgent {
           params,
           creationOpts,
           withoutMcpServers ? refusedMcpServers(names) : undefined,
+          newSessionId,
         ),
     );
   }
@@ -11073,6 +11078,7 @@ export class ClaudeAcpAgent {
     params: NewSessionRequest,
     creationOpts: SessionCreation,
     refused: SdkMcpServers | undefined,
+    newSessionId: string,
   ): Promise<NewSessionResponse> {
     const createStartedAt = performance.now();
     // Validate `cwd` up front. The ACP spec requires an absolute path, and the
@@ -11099,7 +11105,7 @@ export class ClaudeAcpAgent {
       // of a fresh session.
       sessionId = creationOpts.reuseSessionId;
     } else {
-      sessionId = randomUUID();
+      sessionId = newSessionId;
     }
     const timing = new SessionTiming(this.logger, "create", sessionId, createStartedAt);
     timing.phase("validate-cwd");
@@ -11284,9 +11290,13 @@ export class ClaudeAcpAgent {
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
       ...STARTUP_FAILURE_RESULTS_ENV,
     };
-    // With several logins the query runs on the first free one, unless a
+    // With several logins the query runs on the session's login, unless a
     // provider or the client authenticates it another way (credential-pool.ts).
-    const { env, login } = this.logins?.assign(sessionEnv) ?? {
+    // A query that only reads the options is not the session's.
+    const { env, login } = this.logins?.assign(
+      sessionEnv,
+      creationOpts.optionsOnly ? undefined : sessionId,
+    ) ?? {
       env: sessionEnv,
       login: undefined,
     };
