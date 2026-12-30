@@ -406,17 +406,25 @@ describe("Phoenix tracing of an ACP v2 session", () => {
     expect(spans("agent_turn")[0].attributes["claude.stop_reason"]).toBe("cancelled");
   });
 
-  it("ends the turn of a prompt cancelled before Claude Code took it in as cancelled", async () => {
-    await withSession(async ({ push, cancel }) => {
-      const { response } = await push(OPENING);
-      const refused = expect(response).rejects.toMatchObject({ code: -32800 });
-      await cancel();
-      await refused;
-      await turnsEnded(1);
-    });
+  it.each(["cancelled", "started"])(
+    "ends the turn of a prompt that Claude Code reports %s after a cancel as cancelled",
+    async (state) => {
+      await withSession(async ({ claude, push, cancel }) => {
+        const { pushed, response } = await push(OPENING);
+        const answered =
+          state === "cancelled"
+            ? expect(response).rejects.toMatchObject({ code: -32800 })
+            : response;
+        await cancel();
+        claude.send(lifecycle(pushed, state));
+        await answered;
+        if (state === "started") claude.send(idle());
+        await turnsEnded(1);
+      });
 
-    expect(spans("agent_turn")[0].attributes["claude.stop_reason"]).toBe("cancelled");
-  });
+      expect(spans("agent_turn")[0].attributes["claude.stop_reason"]).toBe("cancelled");
+    },
+  );
 
   it("ends the turn of a Claude Code process that died as an error", async () => {
     await withSession(async ({ claude, prompt }) => {

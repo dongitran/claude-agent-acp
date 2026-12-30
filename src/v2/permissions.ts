@@ -59,34 +59,6 @@ export interface PermissionHost {
   requestShows(target: RequestTarget, toolName: string, toolCallId: string): void;
   /** The subject's tool call, with the `_meta` that the client holds of it. */
   toolCallSubject<T extends ToolCallUpdate>(sessionId: string, toolCall: T): T;
-  /**
-   * Whether the tool use is of work that a cancel stopped before the client
-   * saw it (see `StoppedWork`): it is denied without a request (see
-   * {@link denyingStoppedWork}).
-   */
-  dropsToolUse(
-    toolUseId: string,
-    agentId: string | undefined,
-    signal: AbortSignal,
-  ): Promise<boolean>;
-}
-
-/**
- * Denies the tool uses of work that a cancel stopped before the client saw it
- * (see `StoppedWork`), without a request, before `inner` asks the client
- * anything: a permission request, or AskUserQuestion's questions. The client
- * was told that this work never ran.
- */
-export function denyingStoppedWork(
-  host: Pick<PermissionHost, "dropsToolUse">,
-  inner: CanUseTool,
-): CanUseTool {
-  return async (toolName, toolInput, options) => {
-    if (await host.dropsToolUse(options.toolUseID, options.agentID, options.signal)) {
-      return { behavior: "deny", message: "The user cancelled this prompt." };
-    }
-    return inner(toolName, toolInput, options);
-  };
 }
 
 export function canUseTool(host: PermissionHost): CanUseTool {
