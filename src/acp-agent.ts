@@ -2908,7 +2908,9 @@ export class ClaudeAcpAgent {
     this.logins = CredentialPool.fromEnv(process.env, undefined, (message) =>
       this.logger.error(message),
     );
-    if (this.logins) this.logger.log(`${this.logins.size} Claude logins, used one at a time`);
+    if (this.logins) {
+      this.logger.log(`${this.logins.size} Claude logins, taken in turn by sessions`);
+    }
     this.telemetry = initTelemetry(this.logger);
     this.exitPlan = new ExitPlanCoordinator<Session, Turn>({
       currentSession: (id) => this.sessions[id],
@@ -3265,6 +3267,7 @@ export class ClaudeAcpAgent {
       logger: this.logger,
       messageIdForGrouping,
     });
+    this.logins?.follow(sessionId, params.sessionId);
     // The fork row can lack `forkedFrom`: the scan reads it from the first
     // 64 KB of the transcript only. So the fork is held back by its id too.
     this.sessionIndex.onForkCreated(params.sessionId, sessionId);
@@ -4324,11 +4327,11 @@ export class ClaudeAcpAgent {
       this.logger.log(`Session ${sessionId}: ${what}; no other login is free`);
       return undefined;
     }
-    const next = logins.select() + 1;
-    this.logger.log(`Session ${sessionId}: ${what}; the next turn runs on login ${next}`);
+    // No number: the login is picked when the session's query starts again.
+    this.logger.log(`Session ${sessionId}: ${what}; the next turn runs on another login`);
     return {
       refused: block.refused,
-      message: `Login ${login + 1} of ${logins.size} ${why}; the next turn runs on login ${next}.`,
+      message: `Login ${login + 1} of ${logins.size} ${why}; the next turn runs on another login.`,
     };
   }
 
@@ -12267,9 +12270,9 @@ export class ClaudeAcpAgent {
       // Opt-in to session state events like when the agent is idle
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
     };
-    // With several logins (credential-pool.ts) the query runs on the first free
-    // one, unless a provider or the client authenticates it another way.
-    const login = this.logins?.covers(sessionEnv) ? this.logins.select() : undefined;
+    // With several logins (credential-pool.ts) the query runs on the session's
+    // login, unless a provider or the client authenticates it another way.
+    const login = this.logins?.covers(sessionEnv) ? this.logins.loginOf(sessionId) : undefined;
     const env = this.logins ? this.logins.applyTo(sessionEnv, login) : sessionEnv;
     // Scopes the context-window cache to this query's backend (see
     // `contextWindowCache`). Derived from the same `env` object handed to the

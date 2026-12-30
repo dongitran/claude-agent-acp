@@ -13,6 +13,7 @@ import { successfulResultMessage, userEcho } from "./session-doubles.js";
 const sdk = vi.hoisted(() => ({
   query: vi.fn(),
   getSessionMessages: vi.fn().mockResolvedValue([]),
+  forkSession: vi.fn(),
 }));
 vi.mock("@anthropic-ai/claude-agent-sdk", async () => ({
   ...(await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
@@ -32,10 +33,12 @@ describe("CredentialPool", () => {
   let stateFile: string;
 
   beforeEach(async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
     dir = await mkdtemp(path.join(tmpdir(), "credential-pool-"));
     stateFile = path.join(dir, "state.json");
   });
   afterEach(async () => {
+    vi.mocked(Math.random).mockRestore();
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -75,7 +78,60 @@ describe("CredentialPool", () => {
     ]);
   });
 
-  it("uses the first free login and returns to it once its block ends", () => {
+  it("gives new sessions the logins in turn, across processes too", () => {
+    const logins = pool();
+    expect(["s1", "s2", "s3"].map((session) => logins.loginOf(session))).toEqual([0, 1, 0]);
+    expect(pool().loginOf("s4")).toBe(1);
+  });
+
+  it("keeps a session and its forks on the session's login", () => {
+    const logins = pool();
+    expect(logins.loginOf("s1")).toBe(0);
+    expect(logins.loginOf("s2")).toBe(1);
+    expect(logins.loginOf("s2")).toBe(1);
+    expect(logins.loginOf("s1")).toBe(0);
+    logins.follow("fork", "s2");
+    expect(logins.loginOf("fork")).toBe(1);
+    // None of those took a turn: the next new session follows s2.
+    expect(logins.loginOf("s3")).toBe(0);
+    logins.follow("other", "never-started");
+    expect(logins.loginOf("other")).toBe(1);
+  });
+
+  it("moves a session off a blocked login, and leaves it where it went", () => {
+    const logins = pool();
+    expect(logins.loginOf("s1", 1_000)).toBe(0);
+    logins.block(0, 5_000);
+    expect(logins.loginOf("s1", 2_000)).toBe(1);
+    expect(logins.loginOf("s1", 6_000)).toBe(1);
+    expect(logins.loginOf("s2", 6_000)).toBe(0);
+  });
+
+  it("writes no token to the rotation file, and takes turns without a usable one", async () => {
+    const rotationFile = path.join(dir, "acp-credential-rotation.json");
+    pool().loginOf("s1");
+    const written = await readFile(rotationFile, "utf8");
+    expect(written).not.toContain(ONE);
+    await writeFile(rotationFile, "{not json");
+    const logins = pool();
+    expect([logins.loginOf("s1"), logins.loginOf("s2")]).toEqual([0, 1]);
+  });
+
+  it("starts a machine that took no turn yet on any login", () => {
+    vi.mocked(Math.random).mockReturnValue(0.99);
+    const logins = pool();
+    expect(["s1", "s2", "s3"].map((session) => logins.loginOf(session))).toEqual([1, 0, 1]);
+  });
+
+  it("keeps the turns of other logins that share the config directory", () => {
+    const others = { CLAUDE_CODE_OAUTH_TOKEN: THREE, CLAUDE_CODE_OAUTH_TOKEN_2: "other-token" };
+    expect(pool().loginOf("a1")).toBe(0);
+    expect(pool(others).loginOf("b1")).toBe(0);
+    expect(pool().loginOf("a2")).toBe(1);
+    expect(pool(others).loginOf("b2")).toBe(1);
+  });
+
+  it("skips a blocked login until its block ends", () => {
     const logins = pool();
     expect(logins.select(1_000)).toBe(0);
     logins.block(0, 5_000);
@@ -229,6 +285,7 @@ describe("login failover", { timeout: 10_000 }, () => {
     vi.stubEnv("ANTHROPIC_API_KEY", undefined);
     vi.stubEnv("ANTHROPIC_AUTH_TOKEN", undefined);
     vi.stubEnv("ANTHROPIC_MODEL", undefined);
+    vi.spyOn(Math, "random").mockReturnValue(0);
     behaviours = { [ONE]: "ok", [TWO]: "ok" };
     queries = [];
     sdk.query.mockImplementation((request: { options: Options; prompt: AsyncIterable<any> }) => {
@@ -250,6 +307,7 @@ describe("login failover", { timeout: 10_000 }, () => {
   });
 
   afterEach(async () => {
+    vi.mocked(Math.random).mockRestore();
     await agent.dispose();
     vi.unstubAllEnvs();
     vi.clearAllMocks();
@@ -286,6 +344,46 @@ describe("login failover", { timeout: 10_000 }, () => {
     expect(queries[0]!.options.env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN_2");
   });
 
+  it("gives new sessions the logins in turn, and each keeps its own", async () => {
+    const sessions = [await newSession(), await newSession(), await newSession()];
+    for (const sessionId of sessions) {
+      await expect(prompt(sessionId)).resolves.toMatchObject({ stopReason: "end_turn" });
+    }
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, ONE]);
+  });
+
+  it("takes turns with another adapter process", async () => {
+    await newSession();
+    await agent.dispose();
+    await create();
+    await newSession();
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO]);
+  });
+
+  it("starts a session's query again on the session's login", async () => {
+    await newSession();
+    const second = await newSession();
+
+    // Other MCP servers: the adapter replaces the session's query.
+    const mcpServers = [{ name: "tools", command: "true", args: [], env: [] }];
+    await agent.resumeSession({ sessionId: second, cwd, mcpServers });
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, TWO]);
+  });
+
+  it("starts a fork on the login of its source", async () => {
+    await newSession();
+    const second = await newSession();
+
+    // The copy of the transcript, which the query double never writes.
+    sdk.forkSession.mockResolvedValueOnce({ sessionId: randomUUID() });
+    await agent.unstable_forkSession({ sessionId: second, cwd, mcpServers: [] });
+
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, TWO]);
+  });
+
   it("moves to the next login after a usage limit and resumes the conversation", async () => {
     behaviours[ONE] = "limited";
     const sessionId = await newSession();
@@ -300,13 +398,15 @@ describe("login failover", { timeout: 10_000 }, () => {
   it("moves another session before its turn, without failing it", async () => {
     behaviours[ONE] = "limited";
     const first = await newSession();
-    const second = await newSession();
+    await newSession();
+    // The third session is on login 1 too.
+    const third = await newSession();
 
     await failure(first);
-    await expect(prompt(second)).resolves.toMatchObject({ stopReason: "end_turn" });
+    await expect(prompt(third)).resolves.toMatchObject({ stopReason: "end_turn" });
 
-    expect(queries.map((query) => query.login)).toEqual([ONE, ONE, TWO]);
-    expect(queries[2]!.options.resume).toBe(second);
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, ONE, TWO]);
+    expect(queries[3]!.options.resume).toBe(third);
   });
 
   it("moves off a login that fails a follow-up Claude Code started itself", async () => {
@@ -320,15 +420,16 @@ describe("login failover", { timeout: 10_000 }, () => {
     expect(queries.map((query) => query.login)).toEqual([ONE, TWO]);
   });
 
-  it("starts a new session on the first free login, also in another process", async () => {
+  it("keeps new sessions off a login that is out, also in another process", async () => {
     behaviours[ONE] = "limited";
     await failure(await newSession());
     await agent.dispose();
     await create();
 
     await expect(prompt(await newSession())).resolves.toMatchObject({ stopReason: "end_turn" });
+    await expect(prompt(await newSession())).resolves.toMatchObject({ stopReason: "end_turn" });
 
-    expect(queries.at(-1)!.login).toBe(TWO);
+    expect(queries.map((query) => query.login)).toEqual([ONE, TWO, TWO]);
   });
 
   it("keeps the query when every login is out", async () => {
@@ -365,7 +466,7 @@ describe("login failover", { timeout: 10_000 }, () => {
       expect(error.code).not.toBe(RequestError.authRequired().code);
       // Clients such as buzz-acp drop a turn without a retry on these texts.
       expect(error.message).not.toMatch(/Re-authenticate|API Error: 401/);
-      expect(error.message).toContain("login 2");
+      expect(error.message).toContain("the next turn runs on another login");
       expect(queries.map((query) => query.login)).toEqual([ONE, TWO]);
     },
   );

@@ -129,15 +129,22 @@ compaction, display terminals for commands, permission requests, elicitation, pr
 
 ### Several logins
 
-Set `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, … beside `CLAUDE_CODE_OAUTH_TOKEN` and the adapter takes them one at a time, in
-that order. A login that hits its usage limit is left until the limit resets, and a login that is refused (expired or
-revoked) is left for an hour. The session then resumes its conversation on the next free login before its next turn, and
-goes back to the first login in new sessions once that one is free again.
+Set `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, … beside `CLAUDE_CODE_OAUTH_TOKEN` and new sessions take the logins in turn,
+from a random first one: with two, sessions run on logins 1, 2, 1, 2, … or on 2, 1, 2, 1, …, so sessions that run at
+the same time are on different accounts. The adapter processes of one machine take the turns together. A session keeps
+its login, since the prompt cache belongs to one account and on another one the whole conversation is new input. For the
+same reason each login caches the system prompt and tools for itself. A fork starts on the login of its source. The adapter remembers that while it runs: a session
+resumed after a restart takes a turn like a new one.
 
-The turn that hit the limit still ends with its error, so a client that retries gets its answer on the new login.
-Switching logins costs one full prompt cache miss. The adapter processes of one machine share what is blocked through
-`acp-credential-state.json` in the Claude config directory, which holds token hashes only. Claude Code gets one token,
-not the numbered ones. A provider set with `providers/set`, an API key or an auth token keeps its own credential.
+A login that hits its usage limit is left until the limit resets, and a login that is refused (expired or revoked) is
+left for an hour. New sessions skip it. Its sessions move to a free login before their next turn, once Claude is idle in
+them, resume their conversations there and stay there.
+
+The turn that hit the limit still ends with its error, so a client that retries gets its answer on the other login.
+Two files in the Claude config directory, `acp-credential-state.json` (what is blocked) and
+`acp-credential-rotation.json` (the turns), hold token hashes only. Claude Code gets one token, not the numbered ones.
+A provider set with `providers/set`, an API key, an auth token or a cloud route (Bedrock, Vertex, Foundry) keeps its
+own credential.
 
 Each token should belong to its own account: two tokens of one account share its limits.
 
