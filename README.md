@@ -130,8 +130,8 @@ compaction, display terminals for commands, permission requests, elicitation, pr
 ### Several logins
 
 Set `CLAUDE_CODE_OAUTH_TOKEN_2`, `_3`, … beside `CLAUDE_CODE_OAUTH_TOKEN` and new sessions take the logins in turn,
-from a random first one: with two, sessions run on logins 1, 2, 1, 2, … or on 2, 1, 2, 1, …, so sessions that run at
-the same time are on different accounts. The adapter processes of one machine take the turns together. A session keeps
+from a random first one: with two, sessions run on logins 1, 2, 1, 2, … or on 2, 1, 2, 1, …, so sessions started one
+after another are on different accounts. The adapter processes of one machine take the turns together. A session keeps
 its login, since the prompt cache belongs to one account and on another one the whole conversation is new input. For the
 same reason each login caches the system prompt and tools for itself. A fork starts on the login of its source. The adapter remembers that while it runs: a session
 resumed after a restart takes a turn like a new one.
