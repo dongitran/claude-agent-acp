@@ -111,6 +111,17 @@ Without either signal, Agent and Task stay ordinary tool calls and child interac
 root session. Clients that use the historical `_meta["subagent-transcript"]` capability or the
 `forwardSubagentText` session option retain the flattened child transcript.
 
+### Sessions whose process is gone
+
+Each session runs its own Claude Code process, of 200 to 250 MB, until the client closes the session.
+When that process dies, for example because the container ran out of memory, the running turn fails and
+the session stays: its next `session/prompt` starts a new process that resumes the conversation under
+the same session id.
+
+`CLAUDE_AGENT_SESSION_IDLE_MINUTES` ends the process of a session that has done nothing for that long
+and has no background task running. Its next prompt brings it back in the same way. Without the
+variable, an idle session keeps its process.
+
 ### Experimental ACP v2
 
 The adapter also serves the [draft ACP v2](https://agentclientprotocol.com/protocol/v2/overview):
