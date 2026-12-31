@@ -1534,6 +1534,13 @@ export type Session = {
    *  `initialize` now describes a credential that no longer works, so the next
    *  turn recreates the query before it runs. */
   needsSignOutRespawn?: boolean;
+  /** Why the query ended while the client still holds the session: its process
+   *  died, or the adapter closed it because the session was idle (see
+   *  `closeIdleSessions`). The next turn recreates the query, as after a
+   *  sign-out, so the client keeps its session id and the conversation. */
+  queryGone?: "its process died" | "it was idle";
+  /** When the client last gave the session something to do, in epoch ms. */
+  lastClientActivityAt?: number;
   /** The in-flight recreation, so turns that arrive together share one. */
   signOutRespawn?: Promise<void>;
   /** The pooled login this query runs on (see `credential-pool.ts`). */
@@ -1898,6 +1905,9 @@ export class ClaudeAcpAgent {
   }
 
   telemetry: TelemetryService | null = null;
+  /** Looks for idle sessions once a minute (see `closeIdleSessions`), when
+   *  `CLAUDE_AGENT_SESSION_IDLE_MINUTES` says how long a session may idle. */
+  private readonly idleTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     client: AcpClient,
@@ -1924,6 +1934,11 @@ export class ClaudeAcpAgent {
     );
     this.logger = logger ?? console;
     this.logins = CredentialPool.fromEnv(process.env, { logger: this.logger });
+    const idleMs = Number(process.env.CLAUDE_AGENT_SESSION_IDLE_MINUTES) * 60_000;
+    if (idleMs > 0) {
+      this.idleTimer = setInterval(() => this.closeIdleSessions(idleMs), 60_000);
+      this.idleTimer.unref();
+    }
     this.telemetry = initTelemetry(this.logger);
     this.sessionModes = new SessionModeManager({
       getSession: (sessionId) => this.sessions[sessionId],
@@ -2308,7 +2323,9 @@ export class ClaudeAcpAgent {
     const rewind = (async () => {
       // Outside the queue: a provider update queues its own restart there.
       while (this.providerUpdate) await this.providerUpdate;
-      return this.serializeConfigurationChange(sessionId, () => this.rewindLiveSession(params));
+      return this.withLiveQuery(sessionId, () =>
+        this.serializeConfigurationChange(sessionId, () => this.rewindLiveSession(params)),
+      );
     })();
     const settled = rewind.then(
       () => undefined,
@@ -2841,6 +2858,7 @@ export class ClaudeAcpAgent {
     if (!session) {
       throw RequestError.sessionNotFound(params.sessionId);
     }
+    session.lastClientActivityAt = Date.now();
     // Only a client with the guard awaits here (see the remote control
     // command below for why a prompt does not await without a reason).
     if (this.guardsWriters()) {
@@ -3305,11 +3323,11 @@ export class ClaudeAcpAgent {
   }
 
   /** Whether {@link respawnSignedOutSession} recreates the query of `session`
-   *  now: after a sign-out, or because its pooled login is out and another one
-   *  is free. A switch of login also waits for work that no turn owns, such as
-   *  a cycle Claude Code started on its own. */
+   *  now: after a sign-out, because its process is gone, or because its pooled
+   *  login is out and another one is free. A switch of login also waits for
+   *  work that no turn owns, such as a cycle Claude Code started on its own. */
   private signOutRespawnDue(sessionId: string, session: Session): boolean {
-    if (session.needsSignOutRespawn) {
+    if (session.needsSignOutRespawn || session.queryGone) {
       return session.queryClosed || !(session.turnQueue ?? []).some((turn) => !turn.settled);
     }
     if (!this.logins?.shouldLeave(session.login)) return false;
@@ -3385,7 +3403,7 @@ export class ClaudeAcpAgent {
       // Already replaced by a provider restart, or closed.
       if (this.sessions[sessionId] !== session) return;
       this.logger.log(
-        `Recreating Claude session ${sessionId} ${session.needsSignOutRespawn ? "after a sign-out" : "on another login"}`,
+        `Recreating Claude session ${sessionId} ${session.needsSignOutRespawn ? "after a sign-out" : (session.queryGone ?? "on another login")}`,
       );
       try {
         // The signed-out turn may be the first, so the conversation may not be saved yet.
@@ -8016,15 +8034,18 @@ export class ClaudeAcpAgent {
       }
       // Either way the query iterator is finished and the consumer is exiting,
       // so release its resources via closeQueryStream (idempotent). A process
-      // death is unrecoverable, so additionally evict the session so the client
-      // starts fresh; other stream errors keep the session so prompt()/cancel()
-      // can answer with a clear "session ended" error.
+      // that died (the kernel kills one when the container runs out of memory)
+      // leaves the stored conversation behind, so the session stays and its
+      // next turn starts a new process that resumes it: a client that sends the
+      // failed prompt again under the same id gets its answer. Other stream
+      // errors keep the session so prompt()/cancel() can answer with a clear
+      // "session ended" error.
       if (processDied) {
         this.logger.error(`Session ${params.sessionId}: Claude Agent process died: ${message}`);
         failAllTurns(
           RequestError.internalError(
             undefined,
-            "The Claude Agent process exited unexpectedly. Please start a new session.",
+            "The Claude Agent process exited unexpectedly. Please send the prompt again.",
           ),
         );
         this.closeQueryStream(session);
@@ -8034,7 +8055,7 @@ export class ClaudeAcpAgent {
         session.nativeSubagentRuntime?.clear();
         session.asyncTaskRuntime?.clear();
         this.replayedChildModels.delete(params.sessionId);
-        delete this.sessions[params.sessionId];
+        session.queryGone = "its process died";
       } else {
         this.logger.error(`Session ${params.sessionId}: query stream error: ${message}`);
         failAllTurns(
@@ -8584,6 +8605,35 @@ export class ClaudeAcpAgent {
     session.query.close();
   }
 
+  /** Ends the Claude Code process of every session that has done nothing for
+   *  `idleMs`. A client that keeps one session per thread never closes them, and
+   *  each process holds 200 to 250 MB. The session stays: its next turn starts
+   *  a new process that resumes the conversation. */
+  private closeIdleSessions(idleMs: number): void {
+    for (const [sessionId, session] of Object.entries(this.sessions)) {
+      const quietSince = Math.max(session.lastClientActivityAt ?? 0, session.lastTurnEndedAt ?? 0);
+      if (
+        session.queryClosed ||
+        !session.creationParams ||
+        // Undefined until Claude Code reports a first state.
+        (session.lastSessionState !== undefined && session.lastSessionState !== "idle") ||
+        Date.now() - quietSince < idleMs ||
+        // An entry that a level signal ended is kept only to attribute a late resume.
+        [...session.liveBackgroundTasks.values()].some((task) => !task.endedPerLevel) ||
+        this.claudeIsWorking(sessionId, session) ||
+        session.adapterCommands?.busy ||
+        (session.openUserInputs?.size ?? 0) > 0 ||
+        // Closing the query would cut the link that the user follows the session with.
+        session.remoteControlAtStartup?.active
+      ) {
+        continue;
+      }
+      this.logger.log(`Session ${sessionId}: idle, so its Claude Code process ends`);
+      session.queryGone = "it was idle";
+      this.closeQueryStream(session);
+    }
+  }
+
   /** Cleanly tear down a session: cancel in-flight work, release stream
    *  resources, and remove it from the session map. Returns once the turns and
    *  the adapter command (`/plugin`, `/remote-control`) it aborts have ended,
@@ -8663,6 +8713,7 @@ export class ClaudeAcpAgent {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.sessionReads.dispose();
+    clearInterval(this.idleTimer);
     this.sessionIndex.dispose();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
   }
@@ -8716,16 +8767,28 @@ export class ClaudeAcpAgent {
   }
 
   setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
-    return this.serializeConfigurationChange(params.sessionId, () =>
-      this.sessionModes.setSessionMode(params),
+    return this.withLiveQuery(params.sessionId, () =>
+      this.serializeConfigurationChange(params.sessionId, () =>
+        this.sessionModes.setSessionMode(params),
+      ),
     );
+  }
+
+  /** Makes a change that needs the session's query, after recreating a query
+   *  that is gone. A session that has its query sees no extra microtask. */
+  private withLiveQuery<T>(sessionId: string, change: () => Promise<T>): Promise<T> {
+    const session = this.sessions[sessionId];
+    const respawn = session?.queryGone && this.respawnSignedOutSession(sessionId, session);
+    return respawn ? respawn.then(change) : change();
   }
 
   setSessionConfigOption(
     params: SetSessionConfigOptionRequest,
   ): Promise<SetSessionConfigOptionResponse> {
-    return this.serializeConfigurationChange(params.sessionId, () =>
-      this.selectSessionConfigOption(params),
+    return this.withLiveQuery(params.sessionId, () =>
+      this.serializeConfigurationChange(params.sessionId, () =>
+        this.selectSessionConfigOption(params),
+      ),
     );
   }
 
@@ -11845,6 +11908,7 @@ export class ClaudeAcpAgent {
         query: q,
         input: input,
         login,
+        lastClientActivityAt: Date.now(),
         telemetrySystemPrompt: systemPromptText(systemPrompt),
         telemetrySecrets: mcpSecrets(options.mcpServers),
         cancelled: false,

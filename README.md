@@ -78,6 +78,18 @@ npm run build:binary
 npm run smoke:binary            # add `-- --full` to drive a real session; needs a Claude login
 ```
 
+### Sessions whose process is gone (ACP v1)
+
+Each session runs its own Claude Code process, of 200 to 250 MB, until the client closes the session.
+When that process dies, for example because the container ran out of memory, the running turn fails and
+the session stays: its next `session/prompt` starts a new process that resumes the conversation under
+the same session id.
+
+`CLAUDE_AGENT_SESSION_IDLE_MINUTES` ends the process of a session that has done nothing for that long
+and has no background task running. Its next prompt brings it back in the same way. A session with
+Remote Control on keeps its process, as does one that waits for the user. Without the variable, an idle
+session keeps its process.
+
 ### ACP v2 (Preview)
 
 The adapter also serves [ACP v2](https://agentclientprotocol.com/protocol/v2/overview), which is in

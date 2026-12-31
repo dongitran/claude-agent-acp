@@ -180,8 +180,14 @@ export type RemoteControlAtStartupSession = {
 export class RemoteControlAtStartup {
   /** Whether the user's last `/remote-control` on this query turned it off. */
   private turnedOff = false;
+  private on = false;
 
   constructor(private asked: boolean) {}
+
+  /** Whether Remote Control was started on this query and not turned off since. */
+  get active(): boolean {
+    return this.on;
+  }
 
   /**
    * The user ran `command` on this query. Recorded before its request goes
@@ -189,6 +195,7 @@ export class RemoteControlAtStartup {
    */
   commandRan(command: RemoteControlCommand): void {
     this.turnedOff = command.action === "disconnect";
+    this.on = !this.turnedOff;
   }
 
   /**
@@ -223,6 +230,7 @@ export class RemoteControlAtStartup {
       );
       return undefined;
     }
+    this.on = true;
     return startRemoteControl(query, session.logger);
   }
 }
