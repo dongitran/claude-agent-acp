@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
@@ -65,6 +65,8 @@ const toolResult = (id: string, content: unknown, isError = false) => ({
   content,
   ...(isError && { is_error: true }),
 });
+
+const read = (id: string) => ({ type: "tool_use", id, name: "Read", input: { file_path: id } });
 
 describe("Model calls in the trace", () => {
   const originalEnv = process.env;
@@ -343,6 +345,117 @@ describe("Model calls in the trace", () => {
     expect(at(first.endTime)).toBeLessThanOrEqual(at(tool.endTime) + 1);
     expect(at(second.startTime)).toBeGreaterThanOrEqual(at(tool.endTime) - 1);
     expect(at(second.endTime)).toBeLessThanOrEqual(at(turn.endTime) + 1);
+  });
+
+  // Claude Code runs a tool as soon as its block is complete, so a result can come back while the
+  // rest of the response is still streaming
+  it("makes one span of a response whose tools finished while it streamed", () => {
+    const handle = startTurn();
+    const usage = { input_tokens: 2, cache_read_input_tokens: 900, output_tokens: 3 };
+    handle.recordSdkMessage(assistant("msg_1", { type: "text", text: "Reading both." }, usage));
+    handle.recordSdkMessage(assistant("msg_1", read("toolu_1"), usage));
+    handle.recordSdkMessage(results([toolResult("toolu_1", "one")]));
+    handle.recordSdkMessage(assistant("msg_1", read("toolu_2"), usage));
+    handle.recordSdkMessage(results([toolResult("toolu_2", "two")]));
+    handle.recordSdkMessage(messageDelta({ output_tokens: 90 }, "tool_use"));
+    handle.recordSdkMessage(assistant("msg_2", { type: "text", text: "Both read." }));
+    handle.end("OK", "Both read.");
+
+    const calls = spans("llm:").map((span) => span.attributes);
+    expect(calls.map((call) => call["claude.message_id"])).toEqual(["msg_1", "msg_2"]);
+    const [first, second] = calls;
+    expect(first).toMatchObject({
+      "claude.input_messages.count": 1,
+      "llm.input_messages.0.message.role": "user",
+      "llm.output_messages.0.message.content": "Reading both.",
+      "llm.output_messages.0.message.tool_calls.0.tool_call.id": "toolu_1",
+      "llm.output_messages.0.message.tool_calls.1.tool_call.id": "toolu_2",
+      "llm.token_count.prompt": 902,
+      "llm.token_count.completion": 90,
+      "claude.stop_reason": "tool_use",
+    });
+    expect(second).toMatchObject({
+      "claude.input_messages.count": 2,
+      "llm.input_messages.0.message.tool_call_id": "toolu_1",
+      "llm.input_messages.1.message.tool_call_id": "toolu_2",
+    });
+    expect(only("agent_turn").attributes["claude.llm_calls"]).toBe(2);
+  });
+
+  it("does the same for a subagent's response, whose thread gets no message_delta", () => {
+    const handle = startTurn();
+    const sub = { parent_tool_use_id: "toolu_task" };
+    handle.startToolSpan("toolu_task", "Task", { prompt: "Read them" }, true);
+    handle.recordSdkMessage(assistant("msg_s1", read("toolu_1"), undefined, sub));
+    handle.recordSdkMessage(results([toolResult("toolu_1", "one")], "toolu_task"));
+    handle.recordSdkMessage(assistant("msg_s1", read("toolu_2"), undefined, sub));
+    handle.recordSdkMessage(results([toolResult("toolu_2", "two")], "toolu_task"));
+    handle.recordSdkMessage(assistant("msg_s2", { type: "text", text: "Read." }, undefined, sub));
+    handle.endToolSpan("toolu_task", "Read.", false);
+    handle.end("OK", "Read.");
+
+    const calls = spans("llm:").map((span) => span.attributes);
+    expect(calls.map((call) => call["claude.message_id"])).toEqual(["msg_s1", "msg_s2"]);
+    expect(calls[1]).toMatchObject({
+      "claude.input_messages.count": 2,
+      "llm.input_messages.0.message.tool_call_id": "toolu_1",
+      "llm.input_messages.1.message.tool_call_id": "toolu_2",
+    });
+  });
+
+  it("ends a response's span with the response, and starts the next one no earlier", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const begun = Date.now();
+      const at = (ms: number) => vi.setSystemTime(begun + ms);
+      const handle = startTurn();
+      at(10);
+      handle.recordSdkMessage(assistant("msg_1", read("toolu_1")));
+      at(20);
+      handle.recordSdkMessage(results([toolResult("toolu_1", "one")]));
+      at(50);
+      handle.recordSdkMessage(messageDelta({ output_tokens: 90 }, "tool_use"));
+      at(80);
+      handle.recordSdkMessage(assistant("msg_2", { type: "text", text: "One read." }));
+      at(200);
+      handle.end("OK", "One read.");
+
+      const ms = ([seconds, nanos]: [number, number]) => seconds * 1e3 + nanos / 1e6 - begun;
+      expect(spans("llm:").map((span) => [ms(span.startTime), ms(span.endTime)])).toEqual([
+        [0, 50],
+        [50, 80],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a response whole when a steered message is taken while it streams", () => {
+    const handle = startTurn();
+    handle.recordSdkMessage(assistant("msg_1", read("toolu_1")));
+    handle.startSteerSpan({ uuid: "u-1", text: "Also check b.txt", priority: "next" });
+    handle.endSteerSpan("u-1", "echo");
+    handle.recordSdkMessage(assistant("msg_1", read("toolu_2")));
+    handle.recordSdkMessage(assistant("msg_2", { type: "text", text: "Both." }));
+    handle.end("OK", "Both.");
+
+    const calls = spans("llm:").map((span) => span.attributes);
+    expect(calls.map((call) => call["claude.message_id"])).toEqual(["msg_1", "msg_2"]);
+    expect(calls[1]["llm.input_messages.0.message.content"]).toBe("Also check b.txt");
+  });
+
+  it("does not give a response the message_delta of a later one that said nothing", () => {
+    const handle = startTurn();
+    handle.recordSdkMessage(assistant("msg_1", read("toolu_1")));
+    handle.recordSdkMessage(messageDelta({ output_tokens: 90 }, "tool_use"));
+    handle.recordSdkMessage(results([toolResult("toolu_1", "one")]));
+    // The next response had no block, so no `assistant` message opened a call for it
+    handle.recordSdkMessage(messageDelta({ output_tokens: 200 }, "end_turn"));
+    handle.end("OK", "");
+
+    const [call] = spans("llm:").map((span) => span.attributes);
+    expect(call["llm.token_count.completion"]).toBe(90);
+    expect(call["claude.stop_reason"]).toBe("tool_use");
   });
 
   it("records the structure alone when OTEL_CAPTURE_LLM_MESSAGES is not true", async () => {

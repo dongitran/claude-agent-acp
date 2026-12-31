@@ -544,6 +544,8 @@ interface OpenCall {
   toolCalls: Map<string, { name: string; args: unknown }>;
   usage: Partial<AnthropicUsage>;
   stopReason?: string | null;
+  /** The response's `message_delta` with its stop reason came: a later one is another response's. */
+  complete?: boolean;
   error?: string;
 }
 
@@ -565,10 +567,13 @@ export interface TurnSpanHandle {
   /** The SDK took the steered message: ends its span with `steer.delivered=true`. Unknown or ended uuids are ignored. */
   endSteerSpan(uuid: string, delivery: SteerDelivery): void;
   /**
-   * Records one message of the SDK's stream. Each response of the model becomes an `llm:<model>` span: the messages
+   * Records one message of the SDK's stream. Each response of the model becomes one `llm:<model>` span: the messages
    * fed to it since the call before (the prompt, then tool results and steered messages), what it answered (text,
    * thinking, tool calls), its model, token counts and stop reason. The span is a child of the turn's span, or of the
-   * subagent's span for a subagent's response, and runs from what was fed to the model to its response's last block.
+   * subagent's span for a subagent's response. It runs from what was fed to the model, or the end of the call before
+   * if that is later, to the last of its response's blocks and `message_delta`. It is written when its thread's next
+   * response starts, at `recordUsage` (the turn's own thread), or when its subagent or the turn ends. A tool result
+   * that comes in before then is the next call's input: the tool may run while its response is still streaming.
    * A `stream_event` whose event is `message_delta` gives the open call of its thread its final token counts and stop
    * reason; other stream events are ignored. A no-op once the turn has ended. Never throws.
    */
@@ -928,6 +933,8 @@ export function initTelemetry(
           const call = openCalls.get(thread);
           if (!call) return;
           openCalls.delete(thread);
+          // The next request goes out after this response ends, even when the last result it takes came in before
+          lastInputAt.set(thread, Math.max(lastInputAt.get(thread) ?? 0, call.lastAt));
           try {
             const span = call.span;
             const prefix = "llm.output_messages.0.message";
@@ -1001,20 +1008,23 @@ export function initTelemetry(
           }
         };
 
-        // The response's message_delta comes after its last block: the call it closes is the thread's open one. With
-        // no call open (a response with no block), there is nothing to complete.
+        // The response's message_delta comes after its last block: the call it completes is the thread's open one. With
+        // no call open, or only a complete one, this response opened none (it had no block): nothing to complete.
         const recordResponseEnd = (
           thread: string,
           event: NonNullable<SdkStreamMessage["event"]>,
         ): void => {
           const call = openCalls.get(thread);
-          if (!call) return;
+          if (!call || call.complete) return;
           if (event.usage && typeof event.usage === "object") mergeUsage(call, event.usage);
           const stopReason =
             event.delta && typeof event.delta === "object"
               ? (event.delta as { stop_reason?: unknown }).stop_reason
               : undefined;
-          if (typeof stopReason === "string" && stopReason) call.stopReason = stopReason;
+          if (typeof stopReason === "string" && stopReason) {
+            call.stopReason = stopReason;
+            call.complete = true;
+          }
           call.lastAt = Date.now();
         };
 
@@ -1063,8 +1073,9 @@ export function initTelemetry(
           call.lastAt = Date.now();
         };
 
+        // The thread's call stays open: Claude Code runs a tool as soon as its block is complete, so its result can come
+        // in before the response's other blocks. What is fed here is the next call's input.
         const recordFedBack = (thread: string, message: SdkStreamMessage): void => {
-          closeCall(thread);
           const content = message.message?.content;
           if (typeof content === "string") {
             feed(thread, { role: "user", content: cleaned(content) });
@@ -1258,7 +1269,6 @@ export function initTelemetry(
               const text = steerTexts.get(uuid);
               steerTexts.delete(uuid);
               if (text !== undefined) {
-                closeCall("");
                 feed("", { role: "user", content: text });
                 lastInputAt.set("", Date.now());
               }
